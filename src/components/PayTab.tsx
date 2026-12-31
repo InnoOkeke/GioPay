@@ -1,9 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { isAddress, type Address } from "viem";
 import {
   Check,
   Copy,
+  ExternalLink,
   Gift,
   Link2,
   Loader2,
@@ -12,14 +14,21 @@ import {
   Send,
   Share2,
   Users,
+  Wallet,
 } from "lucide-react";
 import {
-  executeShieldedTransferOrSplit,
-  inspectAnomaPayAddress,
-  type ShieldedBalances,
-  type ShieldedReceipt,
+  BEP20_CLAIM_GAS_STIPEND_BNB,
+  createFundedMainnetEnvelopes,
+  type MainnetTxRecord,
   type VaultSession,
 } from "@/lib/anomaEngine";
+import {
+  BSCSCAN_TX_BASE,
+  sendFromConnectedWalletMainnet,
+  sendFromLocalKeyMainnet,
+  type LiveWalletBalances,
+  type MainnetTokenSymbol,
+} from "@/lib/bsc";
 import {
   buildTelegramShareUrl,
   buildWhatsAppShareUrl,
@@ -34,12 +43,13 @@ type PaySubMode = "gift" | "split" | "request";
 
 interface PayTabProps {
   vault: VaultSession | null;
-  balances: ShieldedBalances;
+  connectedAddress: Address | null;
+  connectedBalances: LiveWalletBalances | null;
+  vaultBalances: LiveWalletBalances | null;
+  onConnectWallet: () => Promise<Address>;
   onEnsureVault: () => Promise<VaultSession>;
-  onRecordReceipt: (
-    receipt: ShieldedReceipt,
-    deltaToken?: { token: "USDC" | "USDT" | "WBNB"; delta: number }
-  ) => void;
+  onRecordTx: (record: MainnetTxRecord) => void;
+  onRefreshBalances: () => Promise<void>;
   onOpenClaimPreview: (link: ClaimEnvelopeLink) => void;
   onOpenPayPreview: (link: PaymentRequestLink) => void;
   onHaptic: () => void;
@@ -47,57 +57,61 @@ interface PayTabProps {
 
 interface GeneratedClaimCard {
   label: string;
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
+  amount: string;
+  token: MainnetTokenSymbol;
   url: string;
+  fundingTxHash: string;
   payload: ClaimEnvelopeLink;
 }
 
 export function PayTab({
   vault,
-  balances,
+  connectedAddress,
+  connectedBalances,
+  vaultBalances,
+  onConnectWallet,
   onEnsureVault,
-  onRecordReceipt,
+  onRecordTx,
+  onRefreshBalances,
   onOpenClaimPreview,
   onOpenPayPreview,
   onHaptic,
 }: PayTabProps) {
   const [mode, setMode] = useState<PaySubMode>("gift");
-  const [token, setToken] = useState<"USDC" | "USDT" | "WBNB">("USDC");
-  const [amount, setAmount] = useState("25");
-  const [memo, setMemo] = useState("Coffee & lunch on me");
-  const [recipientPayAddr, setRecipientPayAddr] = useState("");
-  const [recipientValid, setRecipientValid] = useState<boolean | null>(null);
-  const [splitCount, setSplitCount] = useState(4);
-  const [handle, setHandle] = useState("@innocent");
+  const [fundingSource, setFundingSource] = useState<"connected" | "vault">(
+    "connected"
+  );
+  const [token, setToken] = useState<MainnetTokenSymbol>("BNB");
+  const [amount, setAmount] = useState("");
+  const [memo, setMemo] = useState("");
+  const [directRecipientAddr, setDirectRecipientAddr] = useState("");
+  const [splitCount, setSplitCount] = useState(2);
+  const [handle, setHandle] = useState("@giopay");
+
   const [busy, setBusy] = useState(false);
+  const [progressText, setProgressText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [directTxHash, setDirectTxHash] = useState<string | null>(null);
   const [generatedClaims, setGeneratedClaims] = useState<GeneratedClaimCard[]>(
     []
   );
-  const [lastReceipt, setLastReceipt] = useState<ShieldedReceipt | null>(null);
   const [requestLinkUrl, setRequestLinkUrl] = useState<string | null>(null);
   const [requestPayload, setRequestPayload] =
     useState<PaymentRequestLink | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!recipientPayAddr.trim()) {
-      setRecipientValid(null);
-      return;
-    }
-    let active = true;
-    inspectAnomaPayAddress(recipientPayAddr)
-      .then((res) => {
-        if (active) setRecipientValid(Boolean(res?.valid));
-      })
-      .catch(() => {
-        if (active) setRecipientValid(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [recipientPayAddr]);
+  const activeBalObj =
+    fundingSource === "connected" ? connectedBalances : vaultBalances;
+
+  const availableForToken = activeBalObj
+    ? token === "BNB"
+      ? activeBalObj.bnb
+      : token === "USDT"
+        ? activeBalObj.usdt
+        : token === "USDC"
+          ? activeBalObj.usdc
+          : activeBalObj.wbnb
+    : null;
 
   function copyText(id: string, text: string) {
     navigator.clipboard.writeText(text).catch(() => {});
@@ -106,146 +120,203 @@ export function PayTab({
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
   }
 
-  async function handleCreateGiftOrSend(e: React.FormEvent) {
+  async function resolveFundingAccount(): Promise<Address | undefined> {
+    if (fundingSource === "connected") {
+      return connectedAddress || (await onConnectWallet());
+    }
+    return undefined;
+  }
+
+  async function handleGiftOrDirectSend(e: React.FormEvent) {
     e.preventDefault();
-    const amt = Number(amount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setError("Enter a valid amount greater than 0.");
-      return;
-    }
-    if (amt > balances[token]) {
-      setError(`Insufficient shielded ${token}. Shield more in your Vault tab first.`);
-      return;
-    }
-    if (recipientPayAddr.trim() && recipientValid === false) {
-      setError("That Anoma Pay Address failed CRC32 verification. Leave blank to create a shareable claim envelope.");
+    const amtNum = Number(amount);
+    if (!Number.isFinite(amtNum) || amtNum <= 0) {
+      setError("Enter a real mainnet amount greater than 0.");
       return;
     }
 
     setBusy(true);
     setError(null);
+    setDirectTxHash(null);
+    setProgressText(null);
     onHaptic();
-    try {
-      const session = await onEnsureVault();
-      const hasDirectRecipient = Boolean(recipientPayAddr.trim() && recipientValid);
 
-      const { receipt, encryptedEnvelopes } = await executeShieldedTransferOrSplit({
+    try {
+      const trimmedDest = directRecipientAddr.trim();
+      const fromAddr = await resolveFundingAccount();
+
+      // Option 1: Direct BSC Mainnet transfer to a 0x address
+      if (trimmedDest) {
+        if (!isAddress(trimmedDest)) {
+          throw new Error(
+            "Enter a valid 0x BNB address, or leave blank to create a private WhatsApp/Telegram claim link."
+          );
+        }
+        setProgressText(`Confirm ${amount} ${token} on BSC Mainnet...`);
+        let hash: `0x${string}`;
+        if (fundingSource === "connected" && fromAddr) {
+          hash = await sendFromConnectedWalletMainnet({
+            from: fromAddr,
+            to: trimmedDest as Address,
+            amount,
+            token,
+          });
+        } else {
+          const session = await onEnsureVault();
+          const sent = await sendFromLocalKeyMainnet({
+            privateKeyHex: session.stealthPrivateKeyHex,
+            to: trimmedDest as Address,
+            amount,
+            token,
+          });
+          hash = sent.hash;
+        }
+        setDirectTxHash(hash);
+        onRecordTx({
+          id: `send_${Date.now().toString(36)}`,
+          kind: "send",
+          amount,
+          token,
+          txHash: hash,
+          targetAddress: trimmedDest as Address,
+          memo: memo.trim() || "Direct BSC Mainnet transfer",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
+        return;
+      }
+
+      // Option 2: Real BSC Mainnet Stealth Gift Envelope Link
+      const session = await onEnsureVault();
+      const { envelopes, records } = await createFundedMainnetEnvelopes({
         session,
-        kind: hasDirectRecipient ? "send" : "gift",
-        totalAmount: amt,
+        fundingSource,
+        connectedAddress: fromAddr,
         token,
-        recipients: [
-          {
-            label: hasDirectRecipient ? "Direct Anoma Pay Address" : "Private Gift Recipient",
-            payAddress: hasDirectRecipient ? recipientPayAddr.trim() : undefined,
-            amount: amt,
-          },
-        ],
-        memo: memo.trim() || "Private transfer via GioPay",
+        recipients: [{ label: "Private Gift Envelope", amount }],
+        memo: memo.trim() || "Private gift via GioPay",
+        onProgress: setProgressText,
       });
 
-      onRecordReceipt(receipt, { token, delta: -amt });
-      setLastReceipt(receipt);
+      records.forEach((r) => onRecordTx(r));
+      await onRefreshBalances();
 
-      const origin = typeof window !== "undefined" ? window.location.origin : "https://giopay.vercel.app";
-      const cards: GeneratedClaimCard[] = encryptedEnvelopes.map((env) => {
+      const origin =
+        typeof window !== "undefined"
+          ? window.location.origin
+          : "https://giopay.vercel.app";
+
+      const cards: GeneratedClaimCard[] = envelopes.map((env) => {
         const payload: ClaimEnvelopeLink = {
-          v: 1,
+          v: 2,
           kind: "gift",
-          id: receipt.id,
+          id: `gift_${Date.now().toString(36)}`,
           amount: env.amount,
-          token,
+          token: env.token,
           memo: memo.trim() || "Private gift via GioPay",
-          senderAlias: handle || "A friend on GioPay",
+          senderAlias: handle.trim() || "GioPay Sender",
+          stealthAddress: env.stealthAddress,
+          fundingTxHash: env.fundingTxHash,
           slotIndex: env.slotIndex,
-          totalSlots: 1,
+          totalSlots: env.totalSlots,
           ciphertext: env.ciphertext,
-          ephemeralKeyHex: env.ephemeralKeyHex,
-          actionDigest: receipt.actionTreeRootHex,
-          createdAt: receipt.createdAt,
+          linkSecretHex: env.linkSecretHex,
+          actionDigest: env.actionTreeRootHex,
+          createdAt: new Date().toISOString(),
         };
         return {
-          label: hasDirectRecipient
-            ? "Shielded Transfer Receipt Link"
-            : "Private Gift Claim Link",
+          label: "Mainnet Gift Claim Link",
           amount: env.amount,
-          token,
+          token: env.token,
           url: encodeClaimLink(origin, payload),
+          fundingTxHash: env.fundingTxHash,
           payload,
         };
       });
+
       setGeneratedClaims(cards);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not build ARM transfer.");
+      setError(err instanceof Error ? err.message : "Mainnet transaction failed.");
     } finally {
       setBusy(false);
+      setProgressText(null);
     }
   }
 
-  async function handleCreateSplit(e: React.FormEvent) {
+  async function handleMainnetSplit(e: React.FormEvent) {
     e.preventDefault();
-    const total = Number(amount);
-    if (!Number.isFinite(total) || total <= 0) {
-      setError("Enter a valid total amount to split.");
+    const totalNum = Number(amount);
+    if (!Number.isFinite(totalNum) || totalNum <= 0) {
+      setError("Enter a real total amount greater than 0 to split.");
       return;
     }
-    if (total > balances[token]) {
-      setError(`Insufficient shielded ${token} (${balances[token]} available).`);
-      return;
-    }
+
     setBusy(true);
     setError(null);
+    setProgressText(null);
     onHaptic();
+
     try {
+      const fromAddr = await resolveFundingAccount();
       const session = await onEnsureVault();
-      const each = Number((total / splitCount).toFixed(4));
+      const each = Number((totalNum / splitCount).toFixed(6)).toString();
       const recipients = Array.from({ length: splitCount }, (_, i) => ({
-        label: `Friend #${i + 1}`,
+        label: `Friend #${i + 1} Share`,
         amount: each,
       }));
 
-      const { receipt, encryptedEnvelopes } = await executeShieldedTransferOrSplit({
+      const { envelopes, records } = await createFundedMainnetEnvelopes({
         session,
-        kind: "split",
-        totalAmount: total,
+        fundingSource,
+        connectedAddress: fromAddr,
         token,
         recipients,
-        memo: memo.trim() || `${splitCount}-way group split`,
+        memo: memo.trim() || `${splitCount}-way mainnet split`,
+        onProgress: setProgressText,
       });
 
-      onRecordReceipt(receipt, { token, delta: -total });
-      setLastReceipt(receipt);
+      records.forEach((r) => onRecordTx(r));
+      await onRefreshBalances();
 
-      const origin = typeof window !== "undefined" ? window.location.origin : "https://giopay.vercel.app";
-      const cards: GeneratedClaimCard[] = encryptedEnvelopes.map((env) => {
+      const origin =
+        typeof window !== "undefined"
+          ? window.location.origin
+          : "https://giopay.vercel.app";
+
+      const cards: GeneratedClaimCard[] = envelopes.map((env) => {
         const payload: ClaimEnvelopeLink = {
-          v: 1,
+          v: 2,
           kind: "split",
-          id: `${receipt.id}_${env.slotIndex}`,
+          id: `split_${Date.now().toString(36)}_${env.slotIndex}`,
           amount: env.amount,
-          token,
-          memo: memo.trim() || `${splitCount}-way group split`,
-          senderAlias: handle || "Group Split Host",
+          token: env.token,
+          memo: memo.trim() || `${splitCount}-way split`,
+          senderAlias: handle.trim() || "Group Split Host",
+          stealthAddress: env.stealthAddress,
+          fundingTxHash: env.fundingTxHash,
           slotIndex: env.slotIndex,
           totalSlots: splitCount,
           ciphertext: env.ciphertext,
-          ephemeralKeyHex: env.ephemeralKeyHex,
-          actionDigest: receipt.actionTreeRootHex,
-          createdAt: receipt.createdAt,
+          linkSecretHex: env.linkSecretHex,
+          actionDigest: env.actionTreeRootHex,
+          createdAt: new Date().toISOString(),
         };
         return {
-          label: `Friend #${env.slotIndex} Private Share`,
+          label: `Friend #${env.slotIndex} Mainnet Share`,
           amount: env.amount,
-          token,
+          token: env.token,
           url: encodeClaimLink(origin, payload),
+          fundingTxHash: env.fundingTxHash,
           payload,
         };
       });
+
       setGeneratedClaims(cards);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to build atomic split.");
+      setError(err instanceof Error ? err.message : "Mainnet split failed.");
     } finally {
       setBusy(false);
+      setProgressText(null);
     }
   }
 
@@ -256,15 +327,19 @@ export function PayTab({
     onHaptic();
     try {
       const session = await onEnsureVault();
-      const origin = typeof window !== "undefined" ? window.location.origin : "https://giopay.vercel.app";
-      const parsedAmt = Number(amount);
+      const origin =
+        typeof window !== "undefined"
+          ? window.location.origin
+          : "https://giopay.vercel.app";
+      const amtNum = Number(amount);
       const payload: PaymentRequestLink = {
-        v: 1,
+        v: 2,
         handle: handle.trim() || "@giopay",
         payAddress: session.payAddress,
-        amount: Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt : undefined,
+        stealthEvmAddress: session.stealthEvmAddress,
+        amount: Number.isFinite(amtNum) && amtNum > 0 ? amount : undefined,
         token,
-        memo: memo.trim() || "Private payment or tip via GioPay",
+        memo: memo.trim() || "Private BSC Mainnet payment",
       };
       setRequestPayload(payload);
       setRequestLinkUrl(encodeRequestLink(origin, payload));
@@ -277,14 +352,13 @@ export function PayTab({
 
   const perPerson =
     Number.isFinite(Number(amount)) && Number(amount) > 0
-      ? (Number(amount) / splitCount).toFixed(2)
-      : "0.00";
+      ? Number((Number(amount) / splitCount).toFixed(6)).toString()
+      : "0";
 
   return (
     <div className="grid gap-5 lg:grid-cols-12">
-      {/* Left: Apple Cash Unified Sheet */}
+      {/* Left: Apple Cash Real Mainnet Sheet */}
       <div className="apple-surface rounded-3xl p-5 sm:p-6 lg:col-span-7">
-        {/* Segmented Control */}
         <div className="grid grid-cols-3 rounded-2xl bg-[var(--bg-subtle)] p-1 text-xs font-semibold sm:text-sm">
           <button
             type="button"
@@ -333,31 +407,70 @@ export function PayTab({
           </button>
         </div>
 
+        {/* Funding Source Toggle (Connected Mainnet Wallet vs Passkey Vault) */}
+        {mode !== "request" ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-inset)] px-3.5 py-2.5 text-xs">
+            <span className="font-medium text-[var(--ink-secondary)]">
+              Pay From (BSC Mainnet):
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setFundingSource("connected")}
+                className={`rounded-full px-3 py-1 font-semibold transition ${
+                  fundingSource === "connected"
+                    ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
+                    : "text-[var(--ink-secondary)]"
+                }`}
+              >
+                {connectedAddress
+                  ? `Wallet (${connectedAddress.slice(0, 6)}...)`
+                  : "Browser Wallet"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setFundingSource("vault")}
+                className={`rounded-full px-3 py-1 font-semibold transition ${
+                  fundingSource === "vault"
+                    ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
+                    : "text-[var(--ink-secondary)]"
+                }`}
+              >
+                Passkey Vault
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <form
           onSubmit={
             mode === "gift"
-              ? handleCreateGiftOrSend
+              ? handleGiftOrDirectSend
               : mode === "split"
-                ? handleCreateSplit
+                ? handleMainnetSplit
                 : handleGenerateRequest
           }
-          className="mt-5 space-y-4"
+          className="mt-4 space-y-4"
         >
-          {/* Apple Cash Big Amount Dial */}
+          {/* Real Amount Input */}
           <div className="rounded-2xl bg-[var(--bg-inset)] p-4">
             <div className="flex items-center justify-between text-xs text-[var(--ink-tertiary)]">
               <span>
                 {mode === "split"
-                  ? "Total Bill Amount"
+                  ? "Total Mainnet Amount"
                   : mode === "request"
                     ? "Requested Amount (Optional)"
-                    : "Shielded Amount"}
+                    : "BSC Mainnet Amount"}
               </span>
               <span className="tabular-nums">
-                Available: {balances[token].toFixed(token === "WBNB" ? 3 : 2)}{" "}
-                {token}
+                {availableForToken === null
+                  ? fundingSource === "connected"
+                    ? "Connect wallet to view live balance"
+                    : "Activate vault to view live balance"
+                  : `Live Balance: ${availableForToken.toFixed(token === "BNB" || token === "WBNB" ? 5 : 2)} ${token}`}
               </span>
             </div>
+
             <div className="mt-2 flex items-center gap-3">
               <input
                 type="number"
@@ -369,7 +482,7 @@ export function PayTab({
                 placeholder="0.00"
               />
               <div className="flex shrink-0 gap-1 rounded-xl bg-[var(--bg-subtle)] p-1">
-                {(["USDC", "USDT", "WBNB"] as const).map((t) => (
+                {(["BNB", "USDT", "USDC"] as const).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -385,46 +498,20 @@ export function PayTab({
                 ))}
               </div>
             </div>
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {["10", "25", "50", "120"].map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => setAmount(preset)}
-                  className="tabular-nums rounded-full bg-[var(--bg-subtle)] px-3 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                >
-                  ${preset}
-                </button>
-              ))}
-            </div>
           </div>
 
-          {/* Mode-Specific Controls */}
           {mode === "gift" ? (
-            <div className="space-y-3">
-              <div>
-                <div className="mb-1.5 flex items-center justify-between text-xs">
-                  <label className="font-medium text-[var(--ink-secondary)]">
-                    Recipient Anoma Pay Address (leave blank for WhatsApp/Telegram gift link)
-                  </label>
-                  {recipientValid === true ? (
-                    <span className="font-semibold text-[var(--green)]">
-                      CRC32 Valid (135B)
-                    </span>
-                  ) : recipientValid === false ? (
-                    <span className="font-semibold text-[var(--red)]">
-                      Invalid Checksum
-                    </span>
-                  ) : null}
-                </div>
-                <input
-                  type="text"
-                  value={recipientPayAddr}
-                  onChange={(e) => setRecipientPayAddr(e.target.value)}
-                  placeholder="Optional 135-byte Base64URL Anoma Pay Address..."
-                  className="apple-input h-11 w-full rounded-2xl px-4 font-mono text-xs"
-                />
-              </div>
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+                Direct 0x BNB Address (leave blank to fund a private WhatsApp/Telegram claim link)
+              </label>
+              <input
+                type="text"
+                value={directRecipientAddr}
+                onChange={(e) => setDirectRecipientAddr(e.target.value)}
+                placeholder="Optional 0x... recipient address"
+                className="apple-input h-11 w-full rounded-2xl px-4 font-mono text-xs"
+              />
             </div>
           ) : mode === "split" ? (
             <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-4">
@@ -453,14 +540,14 @@ export function PayTab({
                 ))}
               </div>
               <p className="mt-2.5 text-xs text-[var(--ink-tertiary)]">
-                Built as one atomic multi-receiver ARM ActionTree — friends claim
-                privately in WhatsApp or Telegram without seeing each other&apos;s wallets.
+                Each friend receives a freshly funded BSC Mainnet stealth claim
+                address sealed with AnomaPay AES-256-GCM.
               </p>
             </div>
           ) : (
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-                Your Public Handle or Name
+                Your Handle or Display Name
               </label>
               <input
                 type="text"
@@ -472,7 +559,6 @@ export function PayTab({
             </div>
           )}
 
-          {/* Note / Memo */}
           <div>
             <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
               Private Note (Encrypted Inside Envelope)
@@ -481,10 +567,32 @@ export function PayTab({
               type="text"
               value={memo}
               onChange={(e) => setMemo(e.target.value)}
-              placeholder="Dinner split, birthday gift, design invoice..."
+              placeholder="Optional note..."
               className="apple-input h-11 w-full rounded-2xl px-4 text-sm"
             />
           </div>
+
+          {progressText ? (
+            <div className="flex items-center gap-2 rounded-2xl bg-[var(--accent-soft)] px-4 py-3 text-xs font-medium text-[var(--accent)]">
+              <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+              <span>{progressText}</span>
+            </div>
+          ) : null}
+
+          {directTxHash ? (
+            <div className="flex items-center justify-between rounded-2xl bg-[var(--green-soft)] px-4 py-3 text-xs font-medium text-[var(--green)]">
+              <span>Confirmed on BSC Mainnet!</span>
+              <a
+                href={`${BSCSCAN_TX_BASE}${directTxHash}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 underline"
+              >
+                <span>BscScan TX</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
+          ) : null}
 
           {error ? (
             <div className="rounded-2xl bg-[var(--red-soft)] px-4 py-3 text-sm text-[var(--red)]">
@@ -508,52 +616,66 @@ export function PayTab({
             )}
             <span>
               {busy
-                ? "Running AnomaPay Rust-WASM ARM..."
+                ? "Waiting for BSC Mainnet..."
                 : mode === "gift"
-                  ? recipientPayAddr.trim()
-                    ? `Send ${amount || "0"} ${token} Privately`
-                    : `Create ${amount || "0"} ${token} Private Gift Link`
+                  ? directRecipientAddr.trim()
+                    ? `Send ${amount || "0"} ${token} on BSC Mainnet`
+                    : `Fund ${amount || "0"} ${token} Private Gift on Mainnet`
                   : mode === "split"
-                    ? `Create Atomic ${splitCount}-Way Split (${perPerson} ${token} each)`
-                    : "Generate Private Request & QR Link"}
+                    ? `Fund ${splitCount}-Way Split on BSC Mainnet`
+                    : "Generate Isolated Request & QR Link"}
             </span>
           </button>
 
-          <div className="flex items-center justify-between text-[11px] text-[var(--ink-tertiary)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-tertiary)]">
             <span className="flex items-center gap-1">
               <Lock className="h-3.5 w-3.5 text-[var(--green)]" />
-              Gas abstracted in {token} · Zero native BNB needed to claim
+              {token === "BNB"
+                ? "Recipient claims directly on BSC Mainnet (gas deducted from envelope)"
+                : `Includes ${BEP20_CLAIM_GAS_STIPEND_BNB} BNB gas stipend so recipient claims ${token} with 0 BNB`}
             </span>
-            <span>{vault ? "Passkey Vault Ready" : "Auto-creates Vault"}</span>
+            {!connectedAddress && fundingSource === "connected" && mode !== "request" ? (
+              <button
+                type="button"
+                onClick={() => onConnectWallet().catch((e) => setError(e.message))}
+                className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+              >
+                <Wallet className="h-3 w-3" />
+                <span>Connect Wallet</span>
+              </button>
+            ) : null}
           </div>
         </form>
       </div>
 
-      {/* Right: Shareable WhatsApp & Telegram Output Panel */}
+      {/* Right: Shareable Mainnet Links Output */}
       <div className="apple-surface flex flex-col justify-between rounded-3xl p-5 sm:p-6 lg:col-span-5">
         {mode === "request" && requestLinkUrl && requestPayload ? (
           <div className="animate-sheet-in space-y-5">
             <div>
               <h3 className="text-base font-semibold tracking-tight">
-                Your Private Payment Link Is Ready
+                Private Mainnet Request Link Ready
               </h3>
               <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-                Backed by your 135-byte Anoma Pay Address. Anyone can pay or tip
-                you without seeing your total balance or other senders.
+                Routes payments into your isolated GioPay Passkey Vault (
+                <span className="font-mono">
+                  {requestPayload.stealthEvmAddress.slice(0, 8)}...
+                </span>
+                ) paired with your 135-byte AnomaPay Pay Address.
               </p>
             </div>
 
             <div className="flex justify-center">
               <QrCodeBox
                 value={requestLinkUrl}
-                label={`Scan to pay ${requestPayload.handle} privately`}
+                label={`Scan to pay ${requestPayload.handle} on BSC Mainnet`}
               />
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
               <a
                 href={buildWhatsAppShareUrl(
-                  `Pay ${requestPayload.handle} privately on GioPay${requestPayload.amount ? ` (${requestPayload.amount} ${requestPayload.token})` : ""} — ${requestPayload.memo}`,
+                  `Pay ${requestPayload.handle} on BNB Smart Chain via GioPay${requestPayload.amount ? ` (${requestPayload.amount} ${requestPayload.token})` : ""} — ${requestPayload.memo}`,
                   requestLinkUrl
                 )}
                 target="_blank"
@@ -565,7 +687,7 @@ export function PayTab({
               </a>
               <a
                 href={buildTelegramShareUrl(
-                  `Pay ${requestPayload.handle} privately via GioPay (${requestPayload.memo})`,
+                  `Pay ${requestPayload.handle} on BNB Smart Chain via GioPay`,
                   requestLinkUrl
                 )}
                 target="_blank"
@@ -588,35 +710,30 @@ export function PayTab({
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
-                <span>{copiedId === "req" ? "Copied Link" : "Copy Link"}</span>
+                <span>{copiedId === "req" ? "Copied" : "Copy Link"}</span>
               </button>
               <button
                 type="button"
                 onClick={() => onOpenPayPreview(requestPayload)}
-                className="apple-btn-secondary flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl text-xs"
+                className="apple-btn-secondary flex h-10 flex-1 items-center justify-center rounded-xl text-xs"
               >
-                <span>Preview Sheet</span>
+                Open Pay Sheet
               </button>
             </div>
           </div>
-        ) : generatedClaims.length > 0 && lastReceipt ? (
+        ) : generatedClaims.length > 0 ? (
           <div className="animate-sheet-in space-y-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h3 className="text-base font-semibold tracking-tight">
-                  {generatedClaims.length > 1
-                    ? `${generatedClaims.length} Private Split Links Ready`
-                    : "Shielded Gift Envelope Sealed"}
+                  Funded on BSC Mainnet
                 </h3>
                 <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                  ARM Action Root{" "}
-                  <span className="font-mono text-[var(--ink-primary)]">
-                    {lastReceipt.actionTreeRootHex.slice(0, 14)}...
-                  </span>
+                  Real mainnet funds confirmed in fresh stealth escrow.
                 </p>
               </div>
               <span className="rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--green)]">
-                AES-GCM Sealed
+                Mainnet Live
               </span>
             </div>
 
@@ -624,8 +741,8 @@ export function PayTab({
               {generatedClaims.map((card, idx) => {
                 const msg =
                   card.payload.kind === "split"
-                    ? `Here is your private ${card.amount} ${card.token} share for "${card.payload.memo}" via GioPay (AnomaPay). Claim without exposing your main wallet:`
-                    : `You received a private ${card.amount} ${card.token} gift on GioPay ("${card.payload.memo}"). Claim privately with zero BNB gas:`;
+                    ? `Here is your ${card.amount} ${card.token} BNB Smart Chain share ("${card.payload.memo}") via GioPay. Claim directly to any wallet:`
+                    : `You received ${card.amount} ${card.token} on BNB Smart Chain ("${card.payload.memo}") via GioPay. Claim privately to any wallet:`;
                 return (
                   <div
                     key={card.payload.id + idx}
@@ -637,6 +754,15 @@ export function PayTab({
                         {card.amount} {card.token}
                       </span>
                     </div>
+                    <a
+                      href={`${BSCSCAN_TX_BASE}${card.fundingTxHash}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-1 inline-flex items-center gap-1 font-mono text-[11px] text-[var(--accent)] hover:underline"
+                    >
+                      <span>BscScan: {card.fundingTxHash.slice(0, 14)}...</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       <a
                         href={buildWhatsAppShareUrl(msg, card.url)}
@@ -673,7 +799,7 @@ export function PayTab({
                         onClick={() => onOpenClaimPreview(card.payload)}
                         className="apple-btn-secondary inline-flex h-8 items-center rounded-xl px-2.5 text-[11px]"
                       >
-                        Test Claim
+                        Claim / Reclaim
                       </button>
                     </div>
                   </div>
@@ -687,20 +813,19 @@ export function PayTab({
               <MessageCircle className="h-6 w-6" />
             </div>
             <h3 className="mt-4 text-base font-semibold tracking-tight">
-              Share Private Money in Any Chat
+              Real BSC Mainnet Private Links
             </h3>
             <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-[var(--ink-secondary)]">
-              Seal a shielded gift envelope, split a dinner bill atomically, or
-              generate a QR tip link — ready in one tap for WhatsApp and
-              Telegram.
+              Every gift link and split share is backed by real BNB, USDT, or
+              USDC confirmed on BNB Smart Chain Mainnet — never simulated.
             </p>
             <div className="mt-5 w-full space-y-2 rounded-2xl bg-[var(--bg-inset)] p-4 text-left text-xs text-[var(--ink-secondary)]">
               <p className="font-semibold text-[var(--ink-primary)]">
-                How GioPay protects both sides:
+                End-to-end Mainnet flow:
               </p>
-              <p>1. Sender&apos;s main wallet balance stays invisible.</p>
-              <p>2. Recipient claims into a fresh Anoma Pay Address with zero BNB gas.</p>
-              <p>3. Multi-person splits settle in a single atomic ARM ActionTree.</p>
+              <p>1. Fund a fresh ephemeral stealth address on BSC Mainnet (56).</p>
+              <p>2. Seal the claim key with AnomaPay AES-256-GCM inside the link.</p>
+              <p>3. Share via WhatsApp or Telegram — recipient sweeps on-chain to any wallet.</p>
             </div>
           </div>
         )}

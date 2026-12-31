@@ -1,25 +1,31 @@
+import type { Address, Hex } from "viem";
+import type { MainnetTokenSymbol } from "./bsc";
+
 export interface ClaimEnvelopeLink {
-  v: 1;
+  v: 2;
   kind: "gift" | "split";
   id: string;
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
+  amount: string;
+  token: MainnetTokenSymbol;
   memo: string;
   senderAlias: string;
+  stealthAddress: Address;
+  fundingTxHash: Hex;
   slotIndex?: number;
   totalSlots?: number;
-  ciphertext: string; // Real @anomaorg/anoma-app-sdk aesEncrypt output
-  ephemeralKeyHex: string; // Link secret enabling recipient decryption
+  ciphertext: string; // Real @anomaorg/anoma-app-sdk aesEncrypt of ephemeral key
+  linkSecretHex: Hex;
   actionDigest: string;
   createdAt: string;
 }
 
 export interface PaymentRequestLink {
-  v: 1;
+  v: 2;
   handle: string;
   payAddress: string; // Real 135-byte Base64URL Anoma Pay Address
-  amount?: number;
-  token: "USDC" | "USDT" | "WBNB";
+  stealthEvmAddress: Address; // Isolated Passkey Vault BSC Mainnet receive address
+  amount?: string;
+  token: MainnetTokenSymbol;
   memo: string;
 }
 
@@ -33,7 +39,8 @@ function toBase64Url(input: string): string {
 }
 
 function fromBase64Url(b64u: string): string {
-  const padded = b64u.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64u.length + 3) % 4);
+  const padded =
+    b64u.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64u.length + 3) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -43,14 +50,19 @@ function fromBase64Url(b64u: string): string {
 }
 
 export function encodeClaimLink(origin: string, payload: ClaimEnvelopeLink): string {
-  const encoded = toBase64Url(JSON.stringify(payload));
-  return `${origin}/?claim=${encoded}`;
+  return `${origin}/?claim=${toBase64Url(JSON.stringify(payload))}`;
 }
 
 export function decodeClaimLink(param: string): ClaimEnvelopeLink | null {
   try {
     const parsed = JSON.parse(fromBase64Url(param)) as ClaimEnvelopeLink;
-    if (parsed && parsed.v === 1 && parsed.ciphertext && parsed.ephemeralKeyHex) {
+    if (
+      parsed &&
+      parsed.v === 2 &&
+      parsed.ciphertext &&
+      parsed.linkSecretHex &&
+      parsed.stealthAddress
+    ) {
       return parsed;
     }
     return null;
@@ -59,15 +71,17 @@ export function decodeClaimLink(param: string): ClaimEnvelopeLink | null {
   }
 }
 
-export function encodeRequestLink(origin: string, payload: PaymentRequestLink): string {
-  const encoded = toBase64Url(JSON.stringify(payload));
-  return `${origin}/?pay=${encoded}`;
+export function encodeRequestLink(
+  origin: string,
+  payload: PaymentRequestLink
+): string {
+  return `${origin}/?pay=${toBase64Url(JSON.stringify(payload))}`;
 }
 
 export function decodeRequestLink(param: string): PaymentRequestLink | null {
   try {
     const parsed = JSON.parse(fromBase64Url(param)) as PaymentRequestLink;
-    if (parsed && parsed.v === 1 && parsed.payAddress) {
+    if (parsed && parsed.v === 2 && parsed.payAddress && parsed.stealthEvmAddress) {
       return parsed;
     }
     return null;
@@ -77,8 +91,7 @@ export function decodeRequestLink(param: string): PaymentRequestLink | null {
 }
 
 export function buildWhatsAppShareUrl(message: string, link: string): string {
-  const full = `${message}\n\n${link}`;
-  return `https://wa.me/?text=${encodeURIComponent(full)}`;
+  return `https://wa.me/?text=${encodeURIComponent(`${message}\n\n${link}`)}`;
 }
 
 export function buildTelegramShareUrl(message: string, link: string): string {
@@ -114,7 +127,8 @@ export function initTelegramMiniApp(): TelegramWebAppInfo {
   if (typeof window === "undefined") {
     return { isTelegram: false, haptic: () => {} };
   }
-  const tg = (window as unknown as { Telegram?: { WebApp?: RawTelegramWebApp } }).Telegram?.WebApp;
+  const tg = (window as unknown as { Telegram?: { WebApp?: RawTelegramWebApp } })
+    .Telegram?.WebApp;
   if (!tg || (!tg.initDataUnsafe?.user && !tg.platform)) {
     return { isTelegram: false, haptic: () => {} };
   }

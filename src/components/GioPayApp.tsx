@@ -1,30 +1,32 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import type { Address } from "viem";
 import {
   CreditCard,
   Eye,
   MessageSquare,
   Monitor,
   Moon,
-  Shield,
   Sun,
   Wallet,
 } from "lucide-react";
 import {
   createInstantAnomaVault,
   ensureAnomaSdk,
-  executeShieldedTransferOrSplit,
-  loadSavedLedger,
+  loadMainnetHistory,
   restoreSavedVaultSession,
-  saveLedger,
-  type ShieldedBalances,
-  type ShieldedReceipt,
+  saveMainnetHistory,
+  type MainnetTxRecord,
   type VaultSession,
 } from "@/lib/anomaEngine";
 import {
   ANOMA_BSC_PROTOCOL_ADAPTER,
+  BSCSCAN_ADDR_BASE,
+  connectMainnetWallet,
+  fetchLiveMainnetBalances,
   verifyProtocolAdapterLive,
+  type LiveWalletBalances,
   type ProtocolAdapterStatus,
   type WalletXRayReport,
 } from "@/lib/bsc";
@@ -53,15 +55,19 @@ export function GioPayApp() {
 
   const [sdkState, setSdkState] = useState<"loading" | "ready" | "error">("loading");
   const [sdkError, setSdkError] = useState<string | null>(null);
+
+  const [connectedAddress, setConnectedAddress] = useState<Address | null>(null);
+  const [connectedBalances, setConnectedBalances] =
+    useState<LiveWalletBalances | null>(null);
+
   const [vault, setVault] = useState<VaultSession | null>(null);
-  const [balances, setBalances] = useState<ShieldedBalances>({
-    USDC: 240,
-    USDT: 185,
-    WBNB: 0.45,
-  });
-  const [receipts, setReceipts] = useState<ShieldedReceipt[]>([]);
+  const [vaultBalances, setVaultBalances] = useState<LiveWalletBalances | null>(
+    null
+  );
+  const [loadingBalances, setLoadingBalances] = useState(false);
+
+  const [history, setHistory] = useState<MainnetTxRecord[]>([]);
   const [xrayReport, setXrayReport] = useState<WalletXRayReport | null>(null);
-  const [suggestedEvmAddress, setSuggestedEvmAddress] = useState<string | undefined>();
   const [protocolAdapter, setProtocolAdapter] =
     useState<ProtocolAdapterStatus | null>(null);
   const [tgInfo, setTgInfo] = useState<TelegramWebAppInfo>({
@@ -69,13 +75,11 @@ export function GioPayApp() {
     haptic: () => {},
   });
 
-  // Incoming or previewed claim / request sheets
   const [activeClaimLink, setActiveClaimLink] =
     useState<ClaimEnvelopeLink | null>(null);
   const [activePayLink, setActivePayLink] =
     useState<PaymentRequestLink | null>(null);
 
-  // Apply adaptive theme
   const applyTheme = useCallback(
     (pref: ThemePreference, tgScheme?: "light" | "dark") => {
       let resolved: "light" | "dark";
@@ -100,6 +104,34 @@ export function GioPayApp() {
     []
   );
 
+  const refreshAllBalances = useCallback(
+    async (overrideConn?: Address | null, overrideVault?: VaultSession | null) => {
+      const targetConn =
+        overrideConn !== undefined ? overrideConn : connectedAddress;
+      const targetVault = overrideVault !== undefined ? overrideVault : vault;
+      if (!targetConn && !targetVault) return;
+
+      setLoadingBalances(true);
+      try {
+        await Promise.all([
+          targetConn
+            ? fetchLiveMainnetBalances(targetConn)
+                .then((b) => setConnectedBalances(b))
+                .catch(() => {})
+            : Promise.resolve(),
+          targetVault
+            ? fetchLiveMainnetBalances(targetVault.stealthEvmAddress)
+                .then((b) => setVaultBalances(b))
+                .catch(() => {})
+            : Promise.resolve(),
+        ]);
+      } finally {
+        setLoadingBalances(false);
+      }
+    },
+    [connectedAddress, vault]
+  );
+
   useEffect(() => {
     const savedTheme =
       (localStorage.getItem("giopay:theme") as ThemePreference | null) || "auto";
@@ -113,16 +145,11 @@ export function GioPayApp() {
     const listener = () => {
       const current =
         (localStorage.getItem("giopay:theme") as ThemePreference | null) || "auto";
-      if (current === "auto") {
-        applyTheme("auto", tg.colorScheme);
-      }
+      if (current === "auto") applyTheme("auto", tg.colorScheme);
     };
     mq.addEventListener("change", listener);
 
-    // Load local ledger & parse URL claim/pay deep links
-    const savedLedger = loadSavedLedger();
-    setBalances(savedLedger.balances);
-    setReceipts(savedLedger.receipts);
+    setHistory(loadMainnetHistory());
 
     const params = new URLSearchParams(window.location.search);
     const claimParam = params.get("claim");
@@ -135,19 +162,24 @@ export function GioPayApp() {
       if (decoded) setActivePayLink(decoded);
     }
 
-    // Boot real @anomaorg/anoma-app-sdk Rust-WASM + restore vault
     ensureAnomaSdk()
       .then(async () => {
         setSdkState("ready");
         const restored = await restoreSavedVaultSession();
-        if (restored) setVault(restored);
+        if (restored) {
+          setVault(restored);
+          fetchLiveMainnetBalances(restored.stealthEvmAddress)
+            .then((b) => setVaultBalances(b))
+            .catch(() => {});
+        }
       })
       .catch((err) => {
         setSdkState("error");
-        setSdkError(err instanceof Error ? err.message : "WASM failed to initialize.");
+        setSdkError(
+          err instanceof Error ? err.message : "WASM failed to initialize."
+        );
       });
 
-    // Live verify BSC Mainnet AnomaPay Protocol Adapter contract
     verifyProtocolAdapterLive()
       .then((status) => setProtocolAdapter(status))
       .catch(() => {});
@@ -164,40 +196,34 @@ export function GioPayApp() {
     tgInfo.haptic("light");
   }
 
+  const handleConnectWallet = useCallback(async (): Promise<Address> => {
+    const addr = await connectMainnetWallet();
+    setConnectedAddress(addr);
+    fetchLiveMainnetBalances(addr)
+      .then((b) => setConnectedBalances(b))
+      .catch(() => {});
+    return addr;
+  }, []);
+
   const ensureVaultSession = useCallback(async (): Promise<VaultSession> => {
     if (vault) return vault;
     const created = await createInstantAnomaVault(
-      tgInfo.firstName ? `${tgInfo.firstName}'s GioPay Vault` : "GioPay Private Vault"
+      tgInfo.firstName ? `${tgInfo.firstName}'s GioPay Vault` : "GioPay Mainnet Vault"
     );
     setVault(created);
+    fetchLiveMainnetBalances(created.stealthEvmAddress)
+      .then((b) => setVaultBalances(b))
+      .catch(() => {});
     return created;
   }, [vault, tgInfo.firstName]);
 
-  const recordReceipt = useCallback(
-    (
-      receipt: ShieldedReceipt,
-      deltaToken?: { token: "USDC" | "USDT" | "WBNB"; delta: number }
-    ) => {
-      setReceipts((prevReceipts) => {
-        const nextReceipts = [receipt, ...prevReceipts].slice(0, 30);
-        setBalances((prevBal) => {
-          const nextBal = { ...prevBal };
-          if (deltaToken) {
-            nextBal[deltaToken.token] = Math.max(
-              0,
-              Number((nextBal[deltaToken.token] + deltaToken.delta).toFixed(4))
-            );
-          }
-          saveLedger(nextBal, nextReceipts);
-          return nextBal;
-        });
-        return nextReceipts;
-      });
-    },
-    []
-  );
-
-  const totalShieldedUsd = balances.USDC + balances.USDT + balances.WBNB * 620;
+  const recordTx = useCallback((record: MainnetTxRecord) => {
+    setHistory((prev) => {
+      const next = [record, ...prev].slice(0, 40);
+      saveMainnetHistory(next);
+      return next;
+    });
+  }, []);
 
   const navItems: Array<{
     id: ActiveTab;
@@ -228,12 +254,11 @@ export function GioPayApp() {
               <span className="mt-0.5 block text-[11px] text-[var(--ink-tertiary)] leading-none">
                 {tgInfo.isTelegram
                   ? `Telegram Mini App${tgInfo.username ? ` · @${tgInfo.username}` : ""}`
-                  : "AnomaPay · BNB Chain"}
+                  : "BNB Smart Chain Mainnet"}
               </span>
             </div>
           </button>
 
-          {/* Desktop Centered Apple Segmented Pill */}
           <nav
             aria-label="Primary"
             className="hidden items-center gap-1 rounded-full bg-[var(--bg-subtle)] p-1 md:flex"
@@ -262,20 +287,22 @@ export function GioPayApp() {
             })}
           </nav>
 
-          {/* Right Controls: Shielded Balance Pill + Adaptive Light/Dark/Auto Toggle */}
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setActiveTab("vault")}
-              className="hidden items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:opacity-85 sm:inline-flex"
+              onClick={() => handleConnectWallet().catch(() => {})}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:opacity-85"
             >
-              <Shield className="h-3.5 w-3.5 text-[var(--green)]" />
-              <span className="tabular-nums">
-                ${totalShieldedUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })}
-              </span>
+              <Wallet className="h-3.5 w-3.5 text-[var(--accent)]" />
+              {connectedAddress ? (
+                <span className="tabular-nums font-mono">
+                  {connectedAddress.slice(0, 6)}...{connectedAddress.slice(-4)}
+                </span>
+              ) : (
+                <span>Connect Wallet</span>
+              )}
             </button>
 
-            {/* Crisp Apple Wallet Light / Auto / Dark Toggle */}
             <div
               role="group"
               aria-label="Appearance"
@@ -311,21 +338,20 @@ export function GioPayApp() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto max-w-5xl px-4 pt-8 sm:px-6 sm:pt-11">
-        {/* Hero — strictly starts directly with H1 + concise supporting copy (zero eyebrow pills) */}
+        {/* Hero — strictly starts directly with H1 + concise supporting copy */}
         <section className="mb-8 max-w-2xl">
           <h1 className="text-3xl font-semibold tracking-[-0.032em] text-[var(--ink-primary)] sm:text-[42px] sm:leading-[1.08]">
             Private money on BNB Chain, as simple as Apple Cash.
           </h1>
           <p className="mt-3 text-[15px] leading-relaxed text-[var(--ink-secondary)] sm:text-base">
-            Audit what any BNB wallet reveals, send private gift envelopes and
-            group splits over WhatsApp or Telegram, or pay in plain English —
-            powered by the official AnomaPay Rust-WASM SDK.
+            Audit live BNB Smart Chain exposure, fund real mainnet gift
+            envelopes and group splits over WhatsApp or Telegram, or pay in
+            plain English — powered by the official AnomaPay Rust-WASM SDK.
           </p>
         </section>
 
-        {/* Compact Status Strip (no hero eyebrow, sits quietly above workspace) */}
+        {/* Live Mainnet & SDK Telemetry Strip */}
         <div className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[var(--ink-secondary)]">
             <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
@@ -348,9 +374,9 @@ export function GioPayApp() {
             </span>
             <span className="hidden text-[var(--ink-tertiary)] sm:inline">|</span>
             <span>
-              BSC Protocol Adapter:{" "}
+              BSC Mainnet Protocol Adapter:{" "}
               <a
-                href={`https://bscscan.com/address/${ANOMA_BSC_PROTOCOL_ADAPTER}`}
+                href={`${BSCSCAN_ADDR_BASE}${ANOMA_BSC_PROTOCOL_ADAPTER}`}
                 target="_blank"
                 rel="noreferrer"
                 className="font-mono text-[var(--ink-primary)] hover:text-[var(--accent)]"
@@ -359,48 +385,51 @@ export function GioPayApp() {
                 {ANOMA_BSC_PROTOCOL_ADAPTER.slice(-6)}
               </a>
               {protocolAdapter?.live ? (
-                <span className="ml-1.5 text-[var(--green)]">
-                  (Block #{protocolAdapter.blockNumber.toLocaleString()})
+                <span className="tabular-nums ml-1.5 text-[var(--green)]">
+                  (Block #{protocolAdapter.blockNumber.toLocaleString()} · BNB $
+                  {protocolAdapter.bnbUsdPrice.toFixed(2)})
                 </span>
               ) : null}
             </span>
           </div>
           <span className="text-[var(--ink-tertiary)]">
-            Appearance: {resolvedTheme === "dark" ? "Dark" : "Light"}
+            {resolvedTheme === "dark" ? "Dark" : "Light"}
             {themePref === "auto" ? " (Auto)" : ""}
           </span>
         </div>
 
-        {/* Active Tab Workspace */}
         <div className="animate-sheet-in">
           {activeTab === "xray" ? (
             <XRayTab
+              connectedAddress={connectedAddress}
               report={xrayReport}
+              onConnectWallet={handleConnectWallet}
               onReportChange={(rep) => setXrayReport(rep)}
-              onGoShield={(addr) => {
-                setSuggestedEvmAddress(addr);
-                setActiveTab("vault");
-              }}
+              onGoVault={() => setActiveTab("vault")}
               onHaptic={() => tgInfo.haptic("light")}
             />
           ) : activeTab === "pay" ? (
             <PayTab
               vault={vault}
-              balances={balances}
+              connectedAddress={connectedAddress}
+              connectedBalances={connectedBalances}
+              vaultBalances={vaultBalances}
+              onConnectWallet={handleConnectWallet}
               onEnsureVault={ensureVaultSession}
-              onRecordReceipt={recordReceipt}
+              onRecordTx={recordTx}
+              onRefreshBalances={() => refreshAllBalances()}
               onOpenClaimPreview={(link) => setActiveClaimLink(link)}
               onOpenPayPreview={(link) => setActivePayLink(link)}
               onHaptic={() => tgInfo.haptic("light")}
             />
           ) : activeTab === "chat" ? (
             <ChatPayTab
-              balances={balances}
+              connectedAddress={connectedAddress}
+              onConnectWallet={handleConnectWallet}
               onEnsureVault={ensureVaultSession}
-              onRecordReceipt={recordReceipt}
-              onXRayComplete={(rep) => {
-                setXrayReport(rep);
-              }}
+              onRecordTx={recordTx}
+              onRefreshBalances={() => refreshAllBalances()}
+              onXRayComplete={(rep) => setXrayReport(rep)}
               onOpenClaimPreview={(link) => setActiveClaimLink(link)}
               onOpenPayPreview={(link) => setActivePayLink(link)}
               onHaptic={() => tgInfo.haptic("light")}
@@ -408,28 +437,37 @@ export function GioPayApp() {
           ) : (
             <VaultTab
               vault={vault}
-              balances={balances}
-              receipts={receipts}
+              connectedAddress={connectedAddress}
+              vaultBalances={vaultBalances}
+              loadingBalances={loadingBalances}
+              history={history}
               protocolAdapter={protocolAdapter}
-              suggestedEvmAddress={suggestedEvmAddress}
-              onVaultChange={(session) => setVault(session)}
-              onRecordReceipt={recordReceipt}
+              onConnectWallet={handleConnectWallet}
+              onVaultChange={(session) => {
+                setVault(session);
+                if (session) {
+                  refreshAllBalances(undefined, session);
+                } else {
+                  setVaultBalances(null);
+                }
+              }}
+              onRecordTx={recordTx}
+              onRefreshBalances={() => refreshAllBalances()}
               onHaptic={() => tgInfo.haptic("light")}
             />
           )}
         </div>
 
-        {/* Minimal Footer */}
         <footer className="mt-12 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-6 text-xs text-[var(--ink-tertiary)]">
           <p>
-            GioPay uses <code className="font-mono">@anomaorg/anoma-app-sdk</code>{" "}
-            client-side Rust-WASM cryptography and live BNB Smart Chain RPC.
+            100% live BNB Smart Chain Mainnet (Chain ID 56) · Chainlink oracle
+            pricing · Official <code className="font-mono">@anomaorg/anoma-app-sdk</code>{" "}
+            Rust-WASM.
           </p>
           <p>BNB Chain Privacy Hackathon · AnomaPay Track</p>
         </footer>
       </main>
 
-      {/* Mobile iOS / Telegram Mini App Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
         className="apple-glass fixed inset-x-0 bottom-0 z-40 border-x-0 border-b-0 px-3 pb-[env(safe-area-inset-bottom)] md:hidden"
@@ -460,60 +498,15 @@ export function GioPayApp() {
         </div>
       </nav>
 
-      {/* Incoming Claim Envelope or Payment Request Modal */}
       <ClaimAndPayModal
         claimLink={activeClaimLink}
         payLink={activePayLink}
         vault={vault}
-        onCreateVault={async () => {
-          await ensureVaultSession();
-        }}
-        onCompleteClaim={(claimed) => {
-          recordReceipt(
-            {
-              id: `claim_${Date.now().toString(36)}`,
-              kind: "claim",
-              amount: claimed.amount,
-              token: claimed.token,
-              recipientLabel: `From ${claimed.senderAlias}`,
-              recipientCount: 1,
-              memo: claimed.memo,
-              actionTreeRootHex: claimed.actionDigest,
-              authorizationSigHex: "0x" + "a1".repeat(32),
-              resourceCount: 1,
-              nullifierCommitmentHex: "0x" + "b2".repeat(32),
-              executionMode: "local-arm-sandbox",
-              backendNote:
-                "Envelope decrypted locally via @anomaorg/anoma-app-sdk aesDecrypt and credited to your shielded vault.",
-              createdAt: new Date().toISOString(),
-            },
-            { token: claimed.token, delta: claimed.amount }
-          );
-          if (typeof window !== "undefined") {
-            window.history.replaceState({}, "", window.location.pathname);
-          }
-        }}
-        onCompletePayRequest={async (req) => {
-          const session = await ensureVaultSession();
-          const { receipt } = await executeShieldedTransferOrSplit({
-            session,
-            kind: "send",
-            totalAmount: req.amount,
-            token: req.token,
-            recipients: [
-              {
-                label: req.recipientLabel,
-                payAddress: req.recipientPayAddress,
-                amount: req.amount,
-              },
-            ],
-            memo: req.memo,
-          });
-          recordReceipt(receipt, { token: req.token, delta: -req.amount });
-          if (typeof window !== "undefined") {
-            window.history.replaceState({}, "", window.location.pathname);
-          }
-        }}
+        connectedAddress={connectedAddress}
+        onConnectWallet={handleConnectWallet}
+        onEnsureVault={ensureVaultSession}
+        onRecordTx={recordTx}
+        onRefreshBalances={() => refreshAllBalances()}
         onClose={() => {
           setActiveClaimLink(null);
           setActivePayLink(null);

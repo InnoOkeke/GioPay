@@ -1,4 +1,5 @@
 import { isAddress } from "viem";
+import type { MainnetTokenSymbol } from "./bsc";
 
 export type ChatIntentKind =
   | "xray"
@@ -6,20 +7,20 @@ export type ChatIntentKind =
   | "send"
   | "split"
   | "request"
-  | "shield"
-  | "unshield"
+  | "deposit"
+  | "withdraw"
   | "help";
 
 export interface ParsedChatIntent {
   kind: ChatIntentKind;
   headline: string;
   summary: string;
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
+  amount: string;
+  token: MainnetTokenSymbol;
   recipientLabel?: string;
   recipientAddress?: string;
   splitCount?: number;
-  perPersonAmount?: number;
+  perPersonAmount?: string;
   memo?: string;
   channel?: "whatsapp" | "telegram" | "link";
   publicComparison: string;
@@ -27,30 +28,23 @@ export interface ParsedChatIntent {
   ctaLabel: string;
 }
 
-function extractToken(text: string): "USDC" | "USDT" | "WBNB" {
+function extractToken(text: string): MainnetTokenSymbol {
   const upper = text.toUpperCase();
   if (upper.includes("USDT")) return "USDT";
-  if (upper.includes("WBNB") || /\bBNB\b/.test(upper)) return "WBNB";
-  return "USDC";
+  if (upper.includes("USDC")) return "USDC";
+  if (upper.includes("WBNB")) return "WBNB";
+  return "BNB";
 }
 
-function extractAmount(text: string, fallback = 25): number {
-  const match = text.match(/\$?\s*(\d+(?:\.\d{1,4})?)\s*(?:usdc|usdt|wbnb|bnb|usd|dollars?)?/i);
-  if (!match) return fallback;
-  const n = Number(match[1]);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+function extractAmount(text: string, token: MainnetTokenSymbol): string {
+  const match = text.match(/\$?\s*(\d+(?:\.\d{1,6})?)\s*(?:usdc|usdt|wbnb|bnb|usd)?/i);
+  if (match && Number(match[1]) > 0) return match[1];
+  return token === "BNB" || token === "WBNB" ? "0.002" : "5";
 }
 
 function extractAddress(text: string): string | undefined {
   const match = text.match(/0x[a-fA-F0-9]{40}/);
   return match && isAddress(match[0]) ? match[0] : undefined;
-}
-
-function extractHandle(text: string): string | undefined {
-  const match = text.match(/@([a-zA-Z0-9_.-]{2,28})/);
-  if (match) return `@${match[1]}`;
-  const toMatch = text.match(/\bto\s+([A-Z][a-z]+)\b/);
-  return toMatch ? toMatch[1] : undefined;
 }
 
 function extractMemo(text: string): string | undefined {
@@ -63,7 +57,6 @@ export function parseChatCommand(rawInput: string): ParsedChatIntent {
   const lower = text.toLowerCase();
   const token = extractToken(text);
   const addr = extractAddress(text);
-  const handle = extractHandle(text);
   const memo = extractMemo(text);
   const channel: "whatsapp" | "telegram" | "link" = lower.includes("whatsapp")
     ? "whatsapp"
@@ -71,155 +64,171 @@ export function parseChatCommand(rawInput: string): ParsedChatIntent {
       ? "telegram"
       : "link";
 
-  // 1. Wallet X-Ray / audit
   if (
-    addr &&
-    (lower.includes("audit") ||
-      lower.includes("check") ||
-      lower.includes("x-ray") ||
-      lower.includes("xray") ||
-      lower.includes("scan") ||
-      lower.includes("expose") ||
-      lower.includes("privacy") ||
-      lower.length <= 48)
+    lower.includes("audit") ||
+    lower.includes("x-ray") ||
+    lower.includes("xray") ||
+    lower.includes("scan") ||
+    lower.includes("exposure") ||
+    (addr && lower.length <= 52)
   ) {
     return {
       kind: "xray",
-      headline: "Live BNB Wallet X-Ray",
-      summary: `Inspect public balances, tx footprint, and exposure score for ${addr.slice(0, 6)}...${addr.slice(-4)} on BNB Smart Chain.`,
-      amount: 0,
+      headline: "Live BSC Mainnet Wallet X-Ray",
+      summary: addr
+        ? `Query real BSC Mainnet balances, Chainlink USD value, and tx footprint for ${addr.slice(0, 6)}...${addr.slice(-4)}.`
+        : "Query real BSC Mainnet exposure for your connected wallet.",
+      amount: "0",
       token,
       recipientAddress: addr,
-      publicComparison: "BscScan exposes full token balances, counterparty links, and timing patterns.",
-      shieldedGuarantee: "GioPay shows exactly what leaks today and lets you shield in one tap with AnomaPay.",
-      ctaLabel: "Run Live X-Ray",
+      publicComparison:
+        "BscScan exposes full token balances, counterparty links, and timing patterns.",
+      shieldedGuarantee:
+        "GioPay shows real mainnet exposure and lets you route funds through isolated stealth vaults and AnomaPay.",
+      ctaLabel: "Run Live Mainnet X-Ray",
     };
   }
 
-  // 2. Group Split
-  if (lower.includes("split") || lower.includes("group") || lower.includes("friends") || lower.includes("dinner")) {
-    const amount = extractAmount(text, 100);
-    const peopleMatch = text.match(/(?:across|between|among|for|with|by)\s+(\d{1,2})\s*(?:friends|people|folks|ways|members|users)?/i);
-    const splitCount = Math.min(12, Math.max(2, peopleMatch ? Number(peopleMatch[1]) : 4));
-    const perPersonAmount = Number((amount / splitCount).toFixed(2));
+  if (
+    lower.includes("split") ||
+    lower.includes("group") ||
+    lower.includes("friends") ||
+    lower.includes("dinner")
+  ) {
+    const amount = extractAmount(text, token);
+    const peopleMatch = text.match(
+      /(?:across|between|among|for|with|by)\s+(\d{1,2})\s*(?:friends|people|folks|ways|members|users)?/i
+    );
+    const splitCount = Math.min(6, Math.max(2, peopleMatch ? Number(peopleMatch[1]) : 3));
+    const perPersonAmount = Number((Number(amount) / splitCount).toFixed(6)).toString();
 
     return {
       kind: "split",
-      headline: `Private ${splitCount}-Way Group Split`,
-      summary: `Split ${amount} ${token} (${perPersonAmount} ${token} each) in one atomic multi-receiver AnomaPay intent.`,
+      headline: `BSC Mainnet ${splitCount}-Way Private Split`,
+      summary: `Fund ${splitCount} isolated stealth claim envelopes (${perPersonAmount} ${token} each, total ${amount} ${token}) on BNB Smart Chain Mainnet.`,
       amount,
       token,
       splitCount,
       perPersonAmount,
       memo: memo || "Group split",
       channel,
-      publicComparison: `Standard Splitwise-on-chain leaks everyone's main wallet balance across ${splitCount} separate public transfers.`,
-      shieldedGuarantee: "ParametersDraftResolver bundles all recipients into one shielded ARM action with private claim links.",
-      ctaLabel: `Create ${splitCount} Private Links`,
+      publicComparison:
+        "Paying friends directly on-chain links every friend's main wallet to your wallet permanently.",
+      shieldedGuarantee:
+        "Each share funds a fresh AES-GCM sealed stealth address + ARM ActionTree commitment so friends sweep to any wallet.",
+      ctaLabel: `Fund ${splitCount} Mainnet Split Links`,
     };
   }
 
-  // 3. Gift Envelope
-  if (lower.includes("gift") || lower.includes("envelope") || lower.includes("red packet") || lower.includes("whatsapp") || lower.includes("telegram")) {
-    const amount = extractAmount(text, 25);
+  if (
+    lower.includes("gift") ||
+    lower.includes("envelope") ||
+    lower.includes("whatsapp") ||
+    lower.includes("telegram")
+  ) {
+    const amount = extractAmount(text, token);
     return {
       kind: "gift",
-      headline: `Encrypted ${amount} ${token} Gift Envelope`,
-      summary: `Seal ${amount} ${token} inside an AES-256-GCM AnomaPay claim link ready for ${channel === "whatsapp" ? "WhatsApp" : channel === "telegram" ? "Telegram" : "chat"}.`,
+      headline: `BSC Mainnet ${amount} ${token} Gift Envelope`,
+      summary: `Fund a real ephemeral stealth address with ${amount} ${token} on BSC Mainnet and seal the claim key using AnomaPay AES-256-GCM.`,
       amount,
       token,
-      recipientLabel: handle || "Private Recipient",
-      memo: memo || "A private gift via GioPay",
+      memo: memo || "Private gift via GioPay",
       channel,
-      publicComparison: "Direct crypto transfers expose your wallet balance and history to the receiver immediately.",
-      shieldedGuarantee: "Encrypted payload reveals zero sender wallet history; receiver claims to their own Anoma Pay Address.",
-      ctaLabel: "Seal & Share Envelope",
+      publicComparison:
+        "Direct mainnet transfers expose your main balance and history to the recipient immediately.",
+      shieldedGuarantee:
+        "Recipient sweeps real mainnet funds from the isolated stealth address into any fresh wallet or Passkey Vault.",
+      ctaLabel: `Fund ${amount} ${token} Gift on Mainnet`,
     };
   }
 
-  // 4. Request / Tip
-  if (lower.includes("request") || lower.includes("invoice") || lower.includes("tip") || lower.includes("charge") || lower.includes("link")) {
-    const amount = extractAmount(text, 35);
+  if (
+    lower.includes("request") ||
+    lower.includes("invoice") ||
+    lower.includes("tip") ||
+    lower.includes("link")
+  ) {
+    const amount = extractAmount(text, token);
     return {
       kind: "request",
       headline: `Private Payment Request (${amount} ${token})`,
-      summary: `Generate a shareable GioPay payment link & QR backed by your 135-byte Anoma Pay Address.`,
+      summary:
+        "Generate a shareable BSC Mainnet request link & QR backed by your isolated Passkey Vault address and 135-byte AnomaPay Pay Address.",
       amount,
       token,
       memo: memo || "Private payment request",
       channel,
-      publicComparison: "Sharing a public 0x invoice address lets clients see every other client paying you.",
-      shieldedGuarantee: "Your 135-byte Pay Address encrypts incoming resources so clients never see your treasury or other payers.",
-      ctaLabel: "Generate Request Link",
+      publicComparison:
+        "Sharing your main 0x wallet lets clients monitor all other incoming payments and balances.",
+      shieldedGuarantee:
+        "Payments land in your isolated Passkey Vault address, keeping your main wallet unexposed.",
+      ctaLabel: "Generate Request & QR Link",
     };
   }
 
-  // 5. Unshield / Withdraw
-  if (lower.includes("unshield") || lower.includes("withdraw") || lower.includes("cash out")) {
-    const amount = extractAmount(text, 20);
+  if (lower.includes("withdraw") || lower.includes("sweep") || lower.includes("cash out")) {
+    const amount = extractAmount(text, token);
     return {
-      kind: "unshield",
-      headline: `Unshield ${amount} ${token} to BNB Wallet`,
-      summary: `Burn shielded AnomaPay resources and unwrap ${amount} ${token} back to a public BNB address.`,
+      kind: "withdraw",
+      headline: `Withdraw ${amount} ${token} From Passkey Vault`,
+      summary: `Broadcast a real BSC Mainnet transfer of ${amount} ${token} from your Passkey Vault${addr ? ` to ${addr.slice(0, 6)}...${addr.slice(-4)}` : ""}.`,
       amount,
       token,
       recipientAddress: addr,
-      publicComparison: "Without shielded pools, every deposit and withdrawal is trivially linked 1-to-1.",
-      shieldedGuarantee: "ARM burn proof releases funds via the BSC Protocol Adapter without exposing your remaining shielded balance.",
-      ctaLabel: "Preview Unshield Proof",
+      publicComparison: "Direct wallet reuse links all deposits and withdrawals.",
+      shieldedGuarantee: "Sign directly from your isolated Passkey Vault on BSC Mainnet.",
+      ctaLabel: `Withdraw ${amount} ${token} on Mainnet`,
     };
   }
 
-  // 6. Shield / Deposit
-  if (lower.includes("shield") || lower.includes("deposit") || lower.includes("hide") || lower.includes("private vault")) {
-    const amount = extractAmount(text, 50);
+  if (lower.includes("deposit") || lower.includes("fund") || lower.includes("shield")) {
+    const amount = extractAmount(text, token);
     return {
-      kind: "shield",
-      headline: `Shield ${amount} ${token} into GioPay Vault`,
-      summary: `Mint an encrypted AnomaPay resource for ${amount} ${token} bound to your Passkey 4-key vault.`,
+      kind: "deposit",
+      headline: `Deposit ${amount} ${token} Into GioPay Vault`,
+      summary: `Send real ${amount} ${token} from your connected wallet to your Passkey Vault on BSC Mainnet.`,
       amount,
       token,
-      publicComparison: "Funds sitting in a public BSC wallet are continuously tracked by analytics and counterparties.",
-      shieldedGuarantee: "TransferLogic.createMintResources creates a persistent encrypted commitment only your nullifier key can spend.",
-      ctaLabel: `Shield ${amount} ${token}`,
+      publicComparison: "Keeping spending money in your primary wallet exposes your entire net worth.",
+      shieldedGuarantee: "Funds move on-chain to your isolated Passkey Vault with full self-custodial backup.",
+      ctaLabel: `Deposit ${amount} ${token} on Mainnet`,
     };
   }
 
-  // 7. Direct Private Send
-  if (lower.includes("send") || lower.includes("pay") || lower.includes("transfer")) {
-    const amount = extractAmount(text, 25);
+  if ((lower.includes("send") || lower.includes("pay") || lower.includes("transfer")) && addr) {
+    const amount = extractAmount(text, token);
     return {
       kind: "send",
-      headline: `Shielded Transfer (${amount} ${token})`,
-      summary: `Send ${amount} ${token} privately to ${handle || "recipient"} with gas abstracted in ${token}.`,
+      headline: `Send ${amount} ${token} on BSC Mainnet`,
+      summary: `Broadcast a real BSC Mainnet transfer of ${amount} ${token} to ${addr.slice(0, 6)}...${addr.slice(-4)}.`,
       amount,
       token,
-      recipientLabel: handle || "Recipient Pay Address",
-      memo: memo || "Private transfer",
-      channel,
-      publicComparison: "Public ERC-20 transfer logs sender, receiver, and exact amount permanently on BscScan.",
-      shieldedGuarantee: "AnomaPay hides sender, receiver, and amount behind a Risc0 ZK proof with zero native BNB needed.",
-      ctaLabel: `Confirm ${amount} ${token} Send`,
+      recipientAddress: addr,
+      memo: memo || "Mainnet transfer",
+      publicComparison: "Standard wallet transfer executed directly on BNB Smart Chain Mainnet.",
+      shieldedGuarantee: "Use Gift Envelope or Vault isolation when you want to break sender-receiver wallet linkage.",
+      ctaLabel: `Send ${amount} ${token} on Mainnet`,
     };
   }
 
   return {
     kind: "help",
-    headline: "Try a Plain-English Privacy Command",
+    headline: "Real BNB Smart Chain Mainnet Commands",
     summary:
-      "Ask GioPay to audit any BNB address, shield stablecoins, split a bill across friends, or create a WhatsApp/Telegram gift envelope.",
-    amount: 25,
-    token: "USDC",
-    publicComparison: "No crypto jargon or manual gas math needed.",
-    shieldedGuarantee: "All command parsing runs 100% locally in your browser — zero prompts sent to third-party servers.",
+      "Connect your wallet and type a real mainnet action — like creating a 0.002 BNB gift envelope for WhatsApp, splitting 5 USDT across 2 friends, or auditing your wallet exposure.",
+    amount: "0",
+    token: "BNB",
+    publicComparison: "Every action executes live on BNB Smart Chain Mainnet (Chain ID 56).",
+    shieldedGuarantee: "Zero simulated balances. All command parsing runs locally in your browser.",
     ctaLabel: "Try Example",
   };
 }
 
 export const CHAT_SUGGESTIONS = [
-  "Split $120 USDT across 4 friends for dinner on WhatsApp",
-  "Create a $25 USDC gift envelope for Telegram",
-  "Shield 50 USDC into my private vault",
-  "Request $40 USDC for freelance design",
-  "Audit 0x8894E0a0c962CB723c1976a4421c95949bE2D4E3",
+  "Create a 0.002 BNB gift envelope for WhatsApp",
+  "Split 0.004 BNB across 2 friends for coffee",
+  "Deposit 0.005 BNB into my vault",
+  "Request 5 USDT for freelance work",
+  "Scan my wallet exposure on BNB Mainnet",
 ];

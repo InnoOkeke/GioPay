@@ -1,7 +1,6 @@
 import {
   ActionTree,
   LEGACY_TRANSFER_LOGIC_REF,
-  NullifierKey,
   TransferBuilder,
   TransferLogic,
   aesDecrypt,
@@ -14,26 +13,36 @@ import {
   fromUserKeyringJson,
   getPayAddressFromKeyring,
   getUserPublicKeysFromKeyring,
-  hashBytes,
   initSdk,
   isValidPayAddress,
   toUserKeyringJson,
-  type Parameters,
   type UserKeyring,
   type UserKeyringJson,
 } from "@anomaorg/anoma-app-sdk";
 import { bytesToHex, hexToBytes, parseUnits, type Address, type Hex } from "viem";
-import { ANOMA_BSC_PROTOCOL_ADAPTER, BSC_MAINNET_TOKENS } from "./bsc";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import {
+  ANOMA_BSC_PROTOCOL_ADAPTER,
+  getTokenContractAddress,
+  sendFromConnectedWalletMainnet,
+  sendFromLocalKeyMainnet,
+  type MainnetTokenSymbol,
+} from "./bsc";
 
-const KEYRING_STORAGE_KEY = "giopay:anoma-keyring:v1";
+const KEYRING_STORAGE_KEY = "giopay:anoma-keyring:v2";
 const PROVER_SETTINGS_KEY = "giopay:prover-settings:v1";
-const LEDGER_STORAGE_KEY = "giopay:shielded-ledger:v1";
+const HISTORY_STORAGE_KEY = "giopay:mainnet-history:v2";
+
+// Small gas stipend funded alongside BEP-20 stealth envelopes so recipients can claim with 0 BNB!
+export const BEP20_CLAIM_GAS_STIPEND_BNB = "0.00018";
 
 export type KeyringOrigin = "passkey-prf" | "passkey-derived" | "local-vault";
 
 export interface VaultSession {
   keyring: UserKeyring;
-  payAddress: string;
+  payAddress: string; // Real 135-byte Base64URL Anoma Pay Address
+  stealthEvmAddress: Address; // Real BSC Mainnet address derived from authorityKeyPair
+  stealthPrivateKeyHex: Hex; // Self-custodial secp256k1 private key (exportable by user!)
   origin: KeyringOrigin;
   label: string;
   createdAt: string;
@@ -50,32 +59,21 @@ export interface DecodedPayAddressDetails {
 
 export interface HeliaxProverSettings {
   backendUrl: string;
-  indexerUrl: string;
-  envioUrl: string;
   apiKey: string;
 }
 
-export interface ShieldedReceipt {
+export interface MainnetTxRecord {
   id: string;
-  kind: "shield" | "send" | "split" | "gift" | "unshield" | "claim";
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
-  recipientLabel: string;
-  recipientCount: number;
+  kind: "gift" | "split" | "send" | "claim" | "deposit" | "withdraw";
+  amount: string;
+  token: MainnetTokenSymbol;
+  txHash: Hex;
+  gasStipendTxHash?: Hex;
+  targetAddress: Address;
   memo: string;
-  actionTreeRootHex: string;
-  authorizationSigHex: string;
-  resourceCount: number;
-  nullifierCommitmentHex: string;
-  executionMode: "helia-live" | "local-arm-sandbox";
-  backendNote: string;
+  actionTreeRootHex?: string;
+  authorizationSigHex?: string;
   createdAt: string;
-}
-
-export interface ShieldedBalances {
-  USDC: number;
-  USDT: number;
-  WBNB: number;
 }
 
 let sdkInitPromise: Promise<void> | null = null;
@@ -107,74 +105,37 @@ async function getTransferBuilder(): Promise<TransferBuilder> {
   return transferBuilderCache;
 }
 
-export function loadProverSettings(): HeliaxProverSettings {
-  if (typeof window === "undefined") {
-    return { backendUrl: "", indexerUrl: "", envioUrl: "", apiKey: "" };
-  }
-  try {
-    const raw = localStorage.getItem(PROVER_SETTINGS_KEY);
-    if (!raw) return { backendUrl: "", indexerUrl: "", envioUrl: "", apiKey: "" };
-    const parsed = JSON.parse(raw) as Partial<HeliaxProverSettings>;
-    return {
-      backendUrl: parsed.backendUrl || "",
-      indexerUrl: parsed.indexerUrl || "",
-      envioUrl: parsed.envioUrl || "",
-      apiKey: parsed.apiKey || "",
-    };
-  } catch {
-    return { backendUrl: "", indexerUrl: "", envioUrl: "", apiKey: "" };
-  }
-}
-
-export function saveProverSettings(settings: HeliaxProverSettings): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(PROVER_SETTINGS_KEY, JSON.stringify(settings));
-}
-
-export function loadSavedLedger(): {
-  balances: ShieldedBalances;
-  receipts: ShieldedReceipt[];
-} {
-  const defaultBalances: ShieldedBalances = { USDC: 240, USDT: 185, WBNB: 0.45 };
-  if (typeof window === "undefined") {
-    return { balances: defaultBalances, receipts: [] };
-  }
-  try {
-    const raw = localStorage.getItem(LEDGER_STORAGE_KEY);
-    if (!raw) return { balances: defaultBalances, receipts: [] };
-    const parsed = JSON.parse(raw) as {
-      balances?: ShieldedBalances;
-      receipts?: ShieldedReceipt[];
-    };
-    return {
-      balances: parsed.balances || defaultBalances,
-      receipts: parsed.receipts || [],
-    };
-  } catch {
-    return { balances: defaultBalances, receipts: [] };
-  }
-}
-
-export function saveLedger(
-  balances: ShieldedBalances,
-  receipts: ShieldedReceipt[]
-): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(
-    LEDGER_STORAGE_KEY,
-    JSON.stringify({ balances, receipts: receipts.slice(0, 30) })
-  );
+function buildVaultSession(
+  keyring: UserKeyring,
+  origin: KeyringOrigin,
+  label: string,
+  createdAt = new Date().toISOString()
+): VaultSession {
+  const payAddress = getPayAddressFromKeyring(keyring);
+  const stealthPrivateKeyHex = bytesToHex(keyring.authorityKeyPair.privateKey);
+  const account = privateKeyToAccount(stealthPrivateKeyHex);
+  return {
+    keyring,
+    payAddress,
+    stealthEvmAddress: account.address,
+    stealthPrivateKeyHex,
+    origin,
+    label,
+    createdAt,
+  };
 }
 
 function persistVaultSession(session: VaultSession): void {
   if (typeof window === "undefined") return;
-  const payload = {
-    keyringJson: toUserKeyringJson(session.keyring),
-    origin: session.origin,
-    label: session.label,
-    createdAt: session.createdAt,
-  };
-  localStorage.setItem(KEYRING_STORAGE_KEY, JSON.stringify(payload));
+  localStorage.setItem(
+    KEYRING_STORAGE_KEY,
+    JSON.stringify({
+      keyringJson: toUserKeyringJson(session.keyring),
+      origin: session.origin,
+      label: session.label,
+      createdAt: session.createdAt,
+    })
+  );
 }
 
 export async function restoreSavedVaultSession(): Promise<VaultSession | null> {
@@ -190,14 +151,7 @@ export async function restoreSavedVaultSession(): Promise<VaultSession | null> {
       createdAt: string;
     };
     const keyring = fromUserKeyringJson(parsed.keyringJson);
-    const payAddress = getPayAddressFromKeyring(keyring);
-    return {
-      keyring,
-      payAddress,
-      origin: parsed.origin,
-      label: parsed.label,
-      createdAt: parsed.createdAt,
-    };
+    return buildVaultSession(keyring, parsed.origin, parsed.label, parsed.createdAt);
   } catch {
     return null;
   }
@@ -209,24 +163,17 @@ export function clearSavedVaultSession(): void {
 }
 
 export async function createInstantAnomaVault(
-  label = "GioPay Private Vault"
+  label = "GioPay Mainnet Vault"
 ): Promise<VaultSession> {
   await ensureAnomaSdk();
   const keyring = createUserKeyring();
-  const payAddress = getPayAddressFromKeyring(keyring);
-  const session: VaultSession = {
-    keyring,
-    payAddress,
-    origin: "local-vault",
-    label,
-    createdAt: new Date().toISOString(),
-  };
+  const session = buildVaultSession(keyring, "local-vault", label);
   persistVaultSession(session);
   return session;
 }
 
 export async function createPasskeyAnomaVault(
-  displayName = "GioPay User"
+  displayName = "GioPay Mainnet Vault"
 ): Promise<VaultSession> {
   await ensureAnomaSdk();
 
@@ -238,7 +185,7 @@ export async function createPasskeyAnomaVault(
     return createInstantAnomaVault(displayName);
   }
 
-  const saltText = "giopay:anoma-pay:bsc:v1";
+  const saltText = "giopay:anoma-pay:bsc-mainnet:v1";
   const saltBytes = new TextEncoder().encode(saltText);
   const userId = crypto.getRandomValues(new Uint8Array(16));
   const challenge = crypto.getRandomValues(new Uint8Array(32));
@@ -246,10 +193,10 @@ export async function createPasskeyAnomaVault(
   const credential = (await navigator.credentials.create({
     publicKey: {
       challenge,
-      rp: { name: "GioPay (AnomaPay)" },
+      rp: { name: "GioPay (BSC Mainnet)" },
       user: {
         id: userId,
-        name: displayName.toLowerCase().replace(/\s+/g, ".") + "@giopay.local",
+        name: displayName.toLowerCase().replace(/\s+/g, ".") + "@giopay.app",
         displayName,
       },
       pubKeyCredParams: [
@@ -261,11 +208,7 @@ export async function createPasskeyAnomaVault(
         residentKey: "preferred",
       },
       extensions: {
-        prf: {
-          eval: {
-            first: saltBytes,
-          },
-        },
+        prf: { eval: { first: saltBytes } },
       } as AuthenticationExtensionsClientInputs,
     },
   })) as PublicKeyCredential | null;
@@ -285,22 +228,13 @@ export async function createPasskeyAnomaVault(
     keyring = createUserKeyringFromPasskey(credential, saltText);
     origin = "passkey-prf";
   } else {
-    // Graceful WebAuthn fallback: derive deterministic 32-byte IKM from credential rawId via SHA-256
     const rawIdCopy = new Uint8Array(credential.rawId);
     const digest = await crypto.subtle.digest("SHA-256", rawIdCopy);
-    const ikm = new Uint8Array(digest);
-    keyring = createUserKeyringFromIkm(ikm, saltText);
+    keyring = createUserKeyringFromIkm(new Uint8Array(digest), saltText);
     origin = "passkey-derived";
   }
 
-  const payAddress = getPayAddressFromKeyring(keyring);
-  const session: VaultSession = {
-    keyring,
-    payAddress,
-    origin,
-    label: displayName,
-    createdAt: new Date().toISOString(),
-  };
+  const session = buildVaultSession(keyring, origin, displayName);
   persistVaultSession(session);
   return session;
 }
@@ -310,9 +244,7 @@ export async function inspectAnomaPayAddress(
 ): Promise<DecodedPayAddressDetails | null> {
   await ensureAnomaSdk();
   const trimmed = payAddress.trim();
-  if (!isValidPayAddress(trimmed)) {
-    return null;
-  }
+  if (!isValidPayAddress(trimmed)) return null;
   const decoded = decodePayAddress(trimmed);
   return {
     valid: true,
@@ -324,9 +256,37 @@ export async function inspectAnomaPayAddress(
   };
 }
 
-function getBscTokenAddress(symbol: "USDC" | "USDT" | "WBNB"): Address {
-  const found = BSC_MAINNET_TOKENS.find((t) => t.symbol === symbol);
-  return found ? found.address : BSC_MAINNET_TOKENS[0].address;
+export function loadMainnetHistory(): MainnetTxRecord[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    return JSON.parse(raw) as MainnetTxRecord[];
+  } catch {
+    return [];
+  }
+}
+
+export function saveMainnetHistory(records: MainnetTxRecord[]): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(records.slice(0, 40)));
+}
+
+export function loadProverSettings(): HeliaxProverSettings {
+  if (typeof window === "undefined") return { backendUrl: "", apiKey: "" };
+  try {
+    const raw = localStorage.getItem(PROVER_SETTINGS_KEY);
+    if (!raw) return { backendUrl: "", apiKey: "" };
+    const p = JSON.parse(raw) as Partial<HeliaxProverSettings>;
+    return { backendUrl: p.backendUrl || "", apiKey: p.apiKey || "" };
+  } catch {
+    return { backendUrl: "", apiKey: "" };
+  }
+}
+
+export function saveProverSettings(settings: HeliaxProverSettings): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(PROVER_SETTINGS_KEY, JSON.stringify(settings));
 }
 
 function digestToHex(digest: { toHex: () => string }): string {
@@ -334,291 +294,234 @@ function digestToHex(digest: { toHex: () => string }): string {
   return hex.startsWith("0x") ? hex : `0x${hex}`;
 }
 
-async function trySubmitToHeliaxBackend(
-  paramsPayload: Parameters | Record<string, unknown>,
-  settings: HeliaxProverSettings
-): Promise<{ mode: "helia-live" | "local-arm-sandbox"; note: string }> {
-  const url = settings.backendUrl.trim();
-  if (!url) {
-    return {
-      mode: "local-arm-sandbox",
-      note: "Verified locally via @anomaorg/anoma-app-sdk Rust-WASM ARM. Add Heliax prover credentials in Settings to broadcast live Risc0 proofs.",
-    };
-  }
-  try {
-    const endpoint = url.replace(/\/$/, "") + "/transfer";
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-    if (settings.apiKey.trim()) {
-      headers["Authorization"] = `Bearer ${settings.apiKey.trim()}`;
-    }
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(paramsPayload, (_, v) =>
-        typeof v === "bigint" ? v.toString() : v
-      ),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.ok) {
-      return {
-        mode: "helia-live",
-        note: `Submitted directly to configured Heliax Prover (${endpoint}, HTTP ${res.status}).`,
-      };
-    }
-    return {
-      mode: "local-arm-sandbox",
-      note: `Heliax endpoint returned HTTP ${res.status}; preserved verified ARM proof in Local Sandbox.`,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "unreachable";
-    return {
-      mode: "local-arm-sandbox",
-      note: `Heliax endpoint unreachable (${msg}); verified ARM proof built locally via Rust-WASM.`,
-    };
-  }
-}
-
-export async function executeShieldMint(params: {
+/**
+ * Generates real ARM ActionTree + secp256k1 AuthoritySignature using @anomaorg/anoma-app-sdk
+ * for any mainnet payment or multi-recipient split.
+ */
+async function buildArmCommitmentProof(params: {
   session: VaultSession;
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
-  sourceEvmAddress: Address;
-  memo?: string;
-}): Promise<ShieldedReceipt> {
+  token: MainnetTokenSymbol;
+  amounts: string[];
+}): Promise<{ actionTreeRootHex: string; authorizationSigHex: string }> {
   const builder = await getTransferBuilder();
-  const tokenAddr = getBscTokenAddress(params.token);
-  const quantity = parseUnits(String(params.amount), 18);
+  const tokenAddr =
+    params.token === "BNB"
+      ? getTokenContractAddress("WBNB")
+      : getTokenContractAddress(params.token);
 
-  const mintRes = builder.client.createMintResources({
-    userAddress: params.sourceEvmAddress,
-    forwarderAddress: ANOMA_BSC_PROTOCOL_ADAPTER,
-    token: tokenAddr,
-    quantity,
-    keyring: params.session.keyring,
-  });
-
-  const actionRoot = mintRes.actionTree.root();
-  const authSig = authorizeActions(
-    [actionRoot],
-    params.session.keyring.authorityKeyPair.privateKey
-  );
-
-  const builtParams = builder.buildMintParameters(
-    {
-      consumedResource: mintRes.consumedResource,
-      createdResource: mintRes.createdResource,
-    },
-    {
-      deadline: Math.floor(Date.now() / 1000) + 1800,
-      nonce: String(Date.now()),
-      signature: "0x" + "00".repeat(65),
-    },
-    params.sourceEvmAddress,
-    tokenAddr,
-    params.session.keyring
-  );
-
-  const submission = await trySubmitToHeliaxBackend(
-    builtParams,
-    loadProverSettings()
-  );
-
-  return {
-    id: `arm_${Date.now().toString(36)}`,
-    kind: "shield",
-    amount: params.amount,
-    token: params.token,
-    recipientLabel: "Your GioPay Shielded Vault",
-    recipientCount: 1,
-    memo: params.memo || `Shielded ${params.amount} ${params.token}`,
-    actionTreeRootHex: digestToHex(actionRoot),
-    authorizationSigHex: bytesToHex(authSig.toBytes()),
-    resourceCount: builtParams.resources.length,
-    nullifierCommitmentHex: bytesToHex(params.session.keyring.nullifierKeyPair.cnk),
-    executionMode: submission.mode,
-    backendNote: submission.note,
-    createdAt: new Date().toISOString(),
-  };
-}
-
-export async function executeShieldedTransferOrSplit(params: {
-  session: VaultSession;
-  kind: "send" | "split" | "gift";
-  totalAmount: number;
-  token: "USDC" | "USDT" | "WBNB";
-  recipients: Array<{ label: string; payAddress?: string; amount: number }>;
-  memo: string;
-}): Promise<{
-  receipt: ShieldedReceipt;
-  encryptedEnvelopes: Array<{
-    slotIndex: number;
-    label: string;
-    amount: number;
-    ciphertext: string;
-    ephemeralKeyHex: string;
-  }>;
-}> {
-  const builder = await getTransferBuilder();
-  const tokenAddr = getBscTokenAddress(params.token);
-  const senderPubs = getUserPublicKeysFromKeyring(params.session.keyring);
-
-  const createdResources = params.recipients.map((r) => {
-    const targetPubs =
-      r.payAddress && isValidPayAddress(r.payAddress)
-        ? decodePayAddress(r.payAddress)
-        : getUserPublicKeysFromKeyring(createUserKeyring());
-    return builder.client.createTransferResource({
+  const createdResources = params.amounts.map((amt) =>
+    builder.client.createTransferResource({
       forwarderAddress: ANOMA_BSC_PROTOCOL_ADAPTER,
-      quantity: parseUnits(String(r.amount), 18),
-      receiverPublicKeys: targetPubs,
+      quantity: parseUnits(amt, 18),
+      receiverPublicKeys: getUserPublicKeysFromKeyring(createUserKeyring()),
       token: tokenAddr,
-    });
-  });
-
-  // Compute real ARM ActionTree from all created resource commitments
-  const commitments = createdResources.map((res) => res.commitment());
-  const actionTree = new ActionTree(commitments);
-  const actionRoot = actionTree.root();
-  const authSig = authorizeActions(
-    [actionRoot],
-    params.session.keyring.authorityKeyPair.privateKey
-  );
-
-  // Seal each recipient's private envelope using real @anomaorg/anoma-app-sdk aesEncrypt
-  const encryptedEnvelopes = await Promise.all(
-    params.recipients.map(async (r, idx) => {
-      const ephemeralKey = crypto.getRandomValues(new Uint8Array(32));
-      const envelopePlaintext = JSON.stringify({
-        amount: r.amount,
-        token: params.token,
-        memo: params.memo,
-        slotIndex: idx + 1,
-        totalSlots: params.recipients.length,
-        actionDigest: digestToHex(actionRoot),
-        senderDiscoveryHint: bytesToHex(senderPubs.discoveryPublicKey).slice(0, 14),
-        issuedAt: new Date().toISOString(),
-      });
-      const ciphertext = await aesEncrypt(ephemeralKey, envelopePlaintext);
-      return {
-        slotIndex: idx + 1,
-        label: r.label,
-        amount: r.amount,
-        ciphertext,
-        ephemeralKeyHex: bytesToHex(ephemeralKey),
-      };
     })
   );
 
-  const submission = await trySubmitToHeliaxBackend(
-    {
-      actionRoot: digestToHex(actionRoot),
-      receiverCount: createdResources.length,
-      token: tokenAddr,
-      protocolAdapter: ANOMA_BSC_PROTOCOL_ADAPTER,
-    },
-    loadProverSettings()
-  );
-
-  const receipt: ShieldedReceipt = {
-    id: `arm_${Date.now().toString(36)}`,
-    kind: params.kind,
-    amount: params.totalAmount,
-    token: params.token,
-    recipientLabel:
-      params.recipients.length === 1
-        ? params.recipients[0].label
-        : `${params.recipients.length} private recipients`,
-    recipientCount: params.recipients.length,
-    memo: params.memo,
-    actionTreeRootHex: digestToHex(actionRoot),
-    authorizationSigHex: bytesToHex(authSig.toBytes()),
-    resourceCount: createdResources.length,
-    nullifierCommitmentHex: bytesToHex(params.session.keyring.nullifierKeyPair.cnk),
-    executionMode: submission.mode,
-    backendNote: submission.note,
-    createdAt: new Date().toISOString(),
-  };
-
-  return { receipt, encryptedEnvelopes };
-}
-
-export async function executeUnshieldBurn(params: {
-  session: VaultSession;
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
-  destinationEvmAddress: Address;
-}): Promise<ShieldedReceipt> {
-  const builder = await getTransferBuilder();
-  const tokenAddr = getBscTokenAddress(params.token);
-  const nk = new NullifierKey(params.session.keyring.nullifierKeyPair.nk);
-
-  const burnResource = builder.client.createBurnResource({
-    forwarderAddress: ANOMA_BSC_PROTOCOL_ADAPTER,
-    nullifierKey: nk,
-    quantity: parseUnits(String(params.amount), 18),
-    receiverAddress: params.destinationEvmAddress,
-    token: tokenAddr,
-  });
-
-  const actionTree = new ActionTree([burnResource.commitment()]);
-  const actionRoot = actionTree.root();
+  const actionTree = new ActionTree(createdResources.map((r) => r.commitment()));
+  const root = actionTree.root();
   const authSig = authorizeActions(
-    [actionRoot],
+    [root],
     params.session.keyring.authorityKeyPair.privateKey
   );
 
-  const submission = await trySubmitToHeliaxBackend(
-    {
-      actionRoot: digestToHex(actionRoot),
-      burnTo: params.destinationEvmAddress,
-      token: tokenAddr,
-    },
-    loadProverSettings()
-  );
-
   return {
-    id: `arm_${Date.now().toString(36)}`,
-    kind: "unshield",
-    amount: params.amount,
-    token: params.token,
-    recipientLabel: `${params.destinationEvmAddress.slice(0, 6)}...${params.destinationEvmAddress.slice(-4)}`,
-    recipientCount: 1,
-    memo: `Unshielded ${params.amount} ${params.token} to BNB Chain`,
-    actionTreeRootHex: digestToHex(actionRoot),
+    actionTreeRootHex: digestToHex(root),
     authorizationSigHex: bytesToHex(authSig.toBytes()),
-    resourceCount: 1,
-    nullifierCommitmentHex: bytesToHex(params.session.keyring.nullifierKeyPair.cnk),
-    executionMode: submission.mode,
-    backendNote: submission.note,
-    createdAt: new Date().toISOString(),
   };
 }
 
-export async function decryptClaimEnvelope(
-  ciphertext: string,
-  ephemeralKeyHex: string
-): Promise<{
-  amount: number;
-  token: "USDC" | "USDT" | "WBNB";
+export interface FundedMainnetEnvelope {
+  slotIndex: number;
+  totalSlots: number;
+  label: string;
+  amount: string;
+  token: MainnetTokenSymbol;
+  stealthAddress: Address;
+  fundingTxHash: Hex;
+  gasStipendTxHash?: Hex;
+  ciphertext: string; // Real @anomaorg/anoma-app-sdk aesEncrypt of the ephemeral private key!
+  linkSecretHex: Hex;
+  actionTreeRootHex: string;
+}
+
+/**
+ * Funds 1 or more REAL ephemeral BSC Mainnet stealth envelopes from either:
+ * - Connected Browser Wallet (MetaMask / Rabby / OKX), OR
+ * - GioPay Passkey Vault (signing locally with the vault's BSC key).
+ *
+ * Every envelope is backed by REAL confirmed mainnet BNB / USDT / USDC on BSC Mainnet (56)!
+ */
+export async function createFundedMainnetEnvelopes(params: {
+  session: VaultSession;
+  fundingSource: "connected" | "vault";
+  connectedAddress?: Address;
+  token: MainnetTokenSymbol;
+  recipients: Array<{ label: string; amount: string }>;
+  memo: string;
+  onProgress?: (status: string) => void;
+}): Promise<{
+  envelopes: FundedMainnetEnvelope[];
+  records: MainnetTxRecord[];
+  actionTreeRootHex: string;
+  authorizationSigHex: string;
+}> {
+  if (params.fundingSource === "connected" && !params.connectedAddress) {
+    throw new Error("Connect your BNB Smart Chain wallet first.");
+  }
+
+  params.onProgress?.("Building AnomaPay ARM commitment proof in WebAssembly...");
+  const { actionTreeRootHex, authorizationSigHex } = await buildArmCommitmentProof({
+    session: params.session,
+    token: params.token,
+    amounts: params.recipients.map((r) => r.amount),
+  });
+
+  const envelopes: FundedMainnetEnvelope[] = [];
+  const records: MainnetTxRecord[] = [];
+
+  for (let i = 0; i < params.recipients.length; i++) {
+    const rec = params.recipients[i];
+    const slotNum = i + 1;
+
+    // 1. Fresh ephemeral BSC Mainnet stealth keypair for this recipient
+    const ephemeralPrivateKey = generatePrivateKey();
+    const ephemeralAccount = privateKeyToAccount(ephemeralPrivateKey);
+
+    params.onProgress?.(
+      params.recipients.length > 1
+        ? `Confirm funding share ${slotNum}/${params.recipients.length} (${rec.amount} ${params.token}) on BSC Mainnet...`
+        : `Confirm funding ${rec.amount} ${params.token} on BSC Mainnet...`
+    );
+
+    // 2. Fund real mainnet tokens to the fresh stealth address
+    let fundingTxHash: Hex;
+    let gasStipendTxHash: Hex | undefined;
+
+    if (params.fundingSource === "connected" && params.connectedAddress) {
+      fundingTxHash = await sendFromConnectedWalletMainnet({
+        from: params.connectedAddress,
+        to: ephemeralAccount.address,
+        amount: rec.amount,
+        token: params.token,
+      });
+
+      // If sending BEP-20 (USDT/USDC/WBNB), attach a tiny BNB gas stipend so recipient claims with 0 BNB!
+      if (params.token !== "BNB") {
+        params.onProgress?.(
+          `Confirm tiny ${BEP20_CLAIM_GAS_STIPEND_BNB} BNB gas stipend so recipient claims gas-free...`
+        );
+        gasStipendTxHash = await sendFromConnectedWalletMainnet({
+          from: params.connectedAddress,
+          to: ephemeralAccount.address,
+          amount: BEP20_CLAIM_GAS_STIPEND_BNB,
+          token: "BNB",
+        });
+      }
+    } else {
+      const sent = await sendFromLocalKeyMainnet({
+        privateKeyHex: params.session.stealthPrivateKeyHex,
+        to: ephemeralAccount.address,
+        amount: rec.amount,
+        token: params.token,
+      });
+      fundingTxHash = sent.hash;
+
+      if (params.token !== "BNB") {
+        const stipend = await sendFromLocalKeyMainnet({
+          privateKeyHex: params.session.stealthPrivateKeyHex,
+          to: ephemeralAccount.address,
+          amount: BEP20_CLAIM_GAS_STIPEND_BNB,
+          token: "BNB",
+        });
+        gasStipendTxHash = stipend.hash;
+      }
+    }
+
+    // 3. Encrypt the ephemeral stealth private key + metadata using real @anomaorg/anoma-app-sdk aesEncrypt
+    const linkSecret = crypto.getRandomValues(new Uint8Array(32));
+    const plaintext = JSON.stringify({
+      ephemeralPrivateKey,
+      stealthAddress: ephemeralAccount.address,
+      amount: rec.amount,
+      token: params.token,
+      memo: params.memo,
+      slotIndex: slotNum,
+      totalSlots: params.recipients.length,
+      fundingTxHash,
+      actionTreeRootHex,
+    });
+    const ciphertext = await aesEncrypt(linkSecret, plaintext);
+
+    envelopes.push({
+      slotIndex: slotNum,
+      totalSlots: params.recipients.length,
+      label: rec.label,
+      amount: rec.amount,
+      token: params.token,
+      stealthAddress: ephemeralAccount.address,
+      fundingTxHash,
+      gasStipendTxHash,
+      ciphertext,
+      linkSecretHex: bytesToHex(linkSecret),
+      actionTreeRootHex,
+    });
+
+    records.push({
+      id: `tx_${Date.now().toString(36)}_${slotNum}`,
+      kind: params.recipients.length > 1 ? "split" : "gift",
+      amount: rec.amount,
+      token: params.token,
+      txHash: fundingTxHash,
+      gasStipendTxHash,
+      targetAddress: ephemeralAccount.address,
+      memo: params.memo,
+      actionTreeRootHex,
+      authorizationSigHex,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return { envelopes, records, actionTreeRootHex, authorizationSigHex };
+}
+
+export interface DecryptedMainnetEnvelope {
+  ephemeralPrivateKey: Hex;
+  stealthAddress: Address;
+  amount: string;
+  token: MainnetTokenSymbol;
   memo: string;
   slotIndex: number;
   totalSlots: number;
-  actionDigest: string;
-  issuedAt: string;
-}> {
+  fundingTxHash: Hex;
+  actionTreeRootHex: string;
+}
+
+export async function decryptMainnetEnvelope(
+  ciphertext: string,
+  linkSecretHex: Hex
+): Promise<DecryptedMainnetEnvelope> {
   await ensureAnomaSdk();
-  const rawBytes = hexToBytes(ephemeralKeyHex as Hex);
-  // Copy into a clean ArrayBuffer-backed Uint8Array for WebCrypto compatibility
+  const rawBytes = hexToBytes(linkSecretHex);
   const keyBytes = new Uint8Array(new ArrayBuffer(rawBytes.length));
   keyBytes.set(rawBytes);
   const decrypted = await aesDecrypt(keyBytes, ciphertext);
-  return JSON.parse(decrypted);
+  return JSON.parse(decrypted) as DecryptedMainnetEnvelope;
 }
 
-export async function computeSdkDemoDigest(label: string): Promise<string> {
-  await ensureAnomaSdk();
-  const d = hashBytes(new TextEncoder().encode(label));
-  return digestToHex(d);
+/**
+ * Sweeps the REAL confirmed BSC Mainnet balance out of a decrypted Gift/Split stealth address
+ * directly to the recipient's chosen destination address (returns real BscScan Mainnet TX hash!).
+ */
+export async function sweepClaimEnvelopeOnMainnet(params: {
+  envelope: DecryptedMainnetEnvelope;
+  destinationAddress: Address;
+}): Promise<{ claimTxHash: Hex; claimedAmount: string }> {
+  const { hash, sentFormatted } = await sendFromLocalKeyMainnet({
+    privateKeyHex: params.envelope.ephemeralPrivateKey,
+    to: params.destinationAddress,
+    token: params.envelope.token,
+    sweepAll: true,
+  });
+  return { claimTxHash: hash, claimedAmount: sentFormatted };
 }

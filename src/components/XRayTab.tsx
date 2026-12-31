@@ -1,9 +1,11 @@
 "use client";
 
 import { useState } from "react";
+import type { Address } from "viem";
 import {
   AlertTriangle,
   ArrowRight,
+  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -12,58 +14,59 @@ import {
   Wallet,
 } from "lucide-react";
 import {
-  SAMPLE_XRAY_WALLETS,
+  BSCSCAN_ADDR_BASE,
   auditBnbWallet,
-  connectBrowserWallet,
-  type BscNetworkMode,
   type WalletXRayReport,
 } from "@/lib/bsc";
 
 interface XRayTabProps {
+  connectedAddress: Address | null;
   report: WalletXRayReport | null;
+  onConnectWallet: () => Promise<Address>;
   onReportChange: (report: WalletXRayReport) => void;
-  onGoShield: (suggestedAddress: string) => void;
+  onGoVault: () => void;
   onHaptic: () => void;
 }
 
 export function XRayTab({
+  connectedAddress,
   report,
+  onConnectWallet,
   onReportChange,
-  onGoShield,
+  onGoVault,
   onHaptic,
 }: XRayTabProps) {
   const [addressInput, setAddressInput] = useState<string>(
-    report?.address || SAMPLE_XRAY_WALLETS[0].address
-  );
-  const [network, setNetwork] = useState<BscNetworkMode>(
-    report?.network || "mainnet"
+    report?.address || connectedAddress || ""
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function runScan(targetAddr?: string, targetNet?: BscNetworkMode) {
+  async function runScan(targetAddr?: string) {
     const addr = (targetAddr ?? addressInput).trim();
-    const net = targetNet ?? network;
-    if (!addr) return;
+    if (!addr) {
+      setError("Connect your wallet or paste any 0x BNB Smart Chain Mainnet address.");
+      return;
+    }
     onHaptic();
     setLoading(true);
     setError(null);
     try {
-      const result = await auditBnbWallet(addr, net);
+      const result = await auditBnbWallet(addr);
       onReportChange(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Scan failed.");
+      setError(err instanceof Error ? err.message : "Live mainnet scan failed.");
     } finally {
       setLoading(false);
     }
   }
 
-  async function handleConnectWallet() {
+  async function handleScanMyWallet() {
     setError(null);
     try {
-      const addr = await connectBrowserWallet();
+      const addr = connectedAddress || (await onConnectWallet());
       setAddressInput(addr);
-      await runScan(addr, network);
+      await runScan(addr);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Wallet connection failed.");
     }
@@ -85,41 +88,19 @@ export function XRayTab({
 
   return (
     <div className="space-y-5">
-      {/* Scanner Card */}
       <div className="apple-surface rounded-3xl p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold tracking-tight">
-              BNB Wallet Privacy X-Ray
+              Live BNB Smart Chain Mainnet X-Ray
             </h2>
             <p className="mt-0.5 text-sm text-[var(--ink-secondary)]">
-              See everything a stranger can trace about any BNB wallet on BscScan in seconds.
+              Reads live BSC Mainnet balances, Chainlink BNB/USD pricing, and transaction history directly from RPC.
             </p>
           </div>
-          <div className="inline-flex rounded-full bg-[var(--bg-subtle)] p-1 text-xs font-medium">
-            <button
-              type="button"
-              onClick={() => setNetwork("mainnet")}
-              className={`rounded-full px-3 py-1.5 transition ${
-                network === "mainnet"
-                  ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
-                  : "text-[var(--ink-secondary)]"
-              }`}
-            >
-              BSC Mainnet
-            </button>
-            <button
-              type="button"
-              onClick={() => setNetwork("testnet")}
-              className={`rounded-full px-3 py-1.5 transition ${
-                network === "testnet"
-                  ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
-                  : "text-[var(--ink-secondary)]"
-              }`}
-            >
-              Testnet
-            </button>
-          </div>
+          <span className="rounded-full bg-[var(--green-soft)] px-3 py-1 text-xs font-semibold text-[var(--green)]">
+            BSC Mainnet (56)
+          </span>
         </div>
 
         <form
@@ -135,7 +116,7 @@ export function XRayTab({
               type="text"
               value={addressInput}
               onChange={(e) => setAddressInput(e.target.value)}
-              placeholder="Paste any 0x BNB Smart Chain address..."
+              placeholder="Paste any 0x BNB Smart Chain Mainnet address..."
               className="apple-input h-12 w-full rounded-2xl pl-10 pr-4 font-mono text-sm"
             />
           </div>
@@ -149,36 +130,18 @@ export function XRayTab({
             ) : (
               <Eye className="h-4 w-4" />
             )}
-            <span>{loading ? "Scanning..." : "Scan Wallet"}</span>
+            <span>{loading ? "Scanning..." : "Scan Address"}</span>
           </button>
           <button
             type="button"
-            onClick={handleConnectWallet}
+            onClick={handleScanMyWallet}
             disabled={loading}
             className="apple-btn-secondary flex h-12 shrink-0 items-center justify-center gap-2 rounded-2xl px-4 text-sm"
           >
             <Wallet className="h-4 w-4" />
-            <span>My Wallet</span>
+            <span>{connectedAddress ? "Scan My Wallet" : "Connect & Scan"}</span>
           </button>
         </form>
-
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-tertiary)]">
-          <span>Try live address:</span>
-          {SAMPLE_XRAY_WALLETS.map((sample) => (
-            <button
-              key={sample.address}
-              type="button"
-              onClick={() => {
-                setAddressInput(sample.address);
-                setNetwork("mainnet");
-                runScan(sample.address, "mainnet");
-              }}
-              className="rounded-full bg-[var(--bg-subtle)] px-3 py-1 text-[var(--ink-secondary)] transition hover:text-[var(--ink-primary)]"
-            >
-              {sample.label}
-            </button>
-          ))}
-        </div>
 
         {error ? (
           <div className="mt-4 flex items-center gap-2 rounded-2xl bg-[var(--red-soft)] px-4 py-3 text-sm text-[var(--red)]">
@@ -188,11 +151,9 @@ export function XRayTab({
         ) : null}
       </div>
 
-      {/* Live Report Results */}
       {report ? (
         <div className="animate-sheet-in space-y-5">
           <div className="grid gap-5 lg:grid-cols-12">
-            {/* Score Card */}
             <div className="apple-surface flex flex-col justify-between rounded-3xl p-6 lg:col-span-5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-[var(--ink-tertiary)]">
@@ -249,9 +210,17 @@ export function XRayTab({
                 </div>
 
                 <div className="min-w-0 space-y-1.5">
-                  <p className="font-mono text-xs text-[var(--ink-secondary)]">
-                    {report.address.slice(0, 10)}...{report.address.slice(-8)}
-                  </p>
+                  <a
+                    href={`${BSCSCAN_ADDR_BASE}${report.address}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-mono text-xs text-[var(--accent)] hover:underline"
+                  >
+                    <span>
+                      {report.address.slice(0, 8)}...{report.address.slice(-6)}
+                    </span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                   <p className="tabular-nums text-2xl font-semibold tracking-tight">
                     $
                     {report.totalVisibleUsd.toLocaleString("en-US", {
@@ -259,36 +228,35 @@ export function XRayTab({
                     })}
                   </p>
                   <p className="text-xs text-[var(--ink-secondary)]">
-                    Visible on public BNB ledger ·{" "}
+                    Live BNB ${report.bnbUsdPrice.toFixed(2)} ·{" "}
                     <span className="tabular-nums font-medium text-[var(--ink-primary)]">
                       {report.txCount.toLocaleString()} txs
                     </span>
                   </p>
                   <p className="text-[11px] text-[var(--ink-tertiary)]">
-                    Live block #{report.blockNumber.toLocaleString()}
+                    BSC Block #{report.blockNumber.toLocaleString()}
                   </p>
                 </div>
               </div>
 
               <button
                 type="button"
-                onClick={() => onGoShield(report.address)}
+                onClick={onGoVault}
                 className="apple-btn-primary flex h-12 w-full items-center justify-center gap-2 rounded-2xl text-sm"
               >
                 <ShieldCheck className="h-4 w-4" />
-                <span>Shield With AnomaPay</span>
+                <span>Isolate Funds in GioPay Vault</span>
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>
 
-            {/* Live Token Exposure Breakdown */}
             <div className="apple-surface rounded-3xl p-6 lg:col-span-7">
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-semibold tracking-tight">
-                  Public Balances Anyone Can Inspect
+                  Live On-Chain Balances
                 </h3>
                 <span className="text-xs text-[var(--ink-tertiary)]">
-                  {report.network === "mainnet" ? "BSC Mainnet" : "BSC Testnet"}
+                  Chainlink Oracle Pricing
                 </span>
               </div>
 
@@ -297,7 +265,7 @@ export function XRayTab({
                   <div>
                     <p className="text-sm font-semibold">BNB</p>
                     <p className="text-xs text-[var(--ink-tertiary)]">
-                      Native BNB Smart Chain balance
+                      Native BNB Smart Chain
                     </p>
                   </div>
                   <div className="text-right">
@@ -305,7 +273,7 @@ export function XRayTab({
                       {report.nativeBalanceFormatted} BNB
                     </p>
                     <p className="tabular-nums text-xs text-[var(--ink-tertiary)]">
-                      ~$
+                      $
                       {report.nativeUsdValue.toLocaleString("en-US", {
                         maximumFractionDigits: 2,
                       })}
@@ -329,7 +297,7 @@ export function XRayTab({
                         {tok.balanceFormatted} {tok.symbol}
                       </p>
                       <p className="tabular-nums text-xs text-[var(--ink-tertiary)]">
-                        ~$
+                        $
                         {tok.usdValue.toLocaleString("en-US", {
                           maximumFractionDigits: 2,
                         })}
@@ -341,10 +309,9 @@ export function XRayTab({
             </div>
           </div>
 
-          {/* Public vs Shielded Findings */}
           <div className="apple-surface rounded-3xl p-6">
             <h3 className="text-base font-semibold tracking-tight">
-              What Strangers See Today vs. What GioPay Shields
+              Public BSC Exposure vs. GioPay Privacy
             </h3>
             <div className="mt-4 grid gap-4 md:grid-cols-2">
               {report.findings.map((finding) => (
@@ -369,7 +336,7 @@ export function XRayTab({
                       <EyeOff className="mt-0.5 h-4 w-4 shrink-0 text-[var(--green)]" />
                       <p className="leading-relaxed text-[var(--ink-secondary)]">
                         <span className="font-semibold text-[var(--green)]">
-                          AnomaPay:{" "}
+                          GioPay:{" "}
                         </span>
                         {finding.shieldedView}
                       </p>
@@ -386,11 +353,11 @@ export function XRayTab({
             <Search className="h-6 w-6" />
           </div>
           <h3 className="mt-4 text-base font-semibold">
-            Paste any BNB address to run a live exposure audit
+            Connect your wallet or paste any BSC Mainnet address
           </h3>
           <p className="mx-auto mt-1.5 max-w-md text-sm text-[var(--ink-secondary)]">
-            GioPay queries live BNB Smart Chain RPC directly from your browser —
-            zero third-party trackers, instant results.
+            Zero hardcoded figures. Every balance, USD price, and transaction
+            count is fetched live from BNB Smart Chain Mainnet RPC and Chainlink.
           </p>
         </div>
       )}

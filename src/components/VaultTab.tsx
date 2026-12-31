@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { isAddress, type Address } from "viem";
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   Check,
@@ -9,11 +11,12 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Fingerprint,
   KeyRound,
   Loader2,
   RefreshCw,
-  Settings2,
   Shield,
   ShieldCheck,
 } from "lucide-react";
@@ -21,44 +24,47 @@ import {
   clearSavedVaultSession,
   createInstantAnomaVault,
   createPasskeyAnomaVault,
-  executeShieldMint,
-  executeUnshieldBurn,
   inspectAnomaPayAddress,
-  loadProverSettings,
-  saveProverSettings,
   type DecodedPayAddressDetails,
-  type HeliaxProverSettings,
-  type ShieldedBalances,
-  type ShieldedReceipt,
+  type MainnetTxRecord,
   type VaultSession,
 } from "@/lib/anomaEngine";
 import {
   ANOMA_BSC_PROTOCOL_ADAPTER,
+  BSCSCAN_ADDR_BASE,
+  BSCSCAN_TX_BASE,
+  sendFromConnectedWalletMainnet,
+  sendFromLocalKeyMainnet,
+  type LiveWalletBalances,
+  type MainnetTokenSymbol,
   type ProtocolAdapterStatus,
 } from "@/lib/bsc";
 
 interface VaultTabProps {
   vault: VaultSession | null;
-  balances: ShieldedBalances;
-  receipts: ShieldedReceipt[];
+  connectedAddress: Address | null;
+  vaultBalances: LiveWalletBalances | null;
+  loadingBalances: boolean;
+  history: MainnetTxRecord[];
   protocolAdapter: ProtocolAdapterStatus | null;
-  suggestedEvmAddress?: string;
+  onConnectWallet: () => Promise<Address>;
   onVaultChange: (session: VaultSession | null) => void;
-  onRecordReceipt: (
-    receipt: ShieldedReceipt,
-    deltaToken?: { token: "USDC" | "USDT" | "WBNB"; delta: number }
-  ) => void;
+  onRecordTx: (record: MainnetTxRecord) => void;
+  onRefreshBalances: () => Promise<void>;
   onHaptic: () => void;
 }
 
 export function VaultTab({
   vault,
-  balances,
-  receipts,
+  connectedAddress,
+  vaultBalances,
+  loadingBalances,
+  history,
   protocolAdapter,
-  suggestedEvmAddress,
+  onConnectWallet,
   onVaultChange,
-  onRecordReceipt,
+  onRecordTx,
+  onRefreshBalances,
   onHaptic,
 }: VaultTabProps) {
   const [creating, setCreating] = useState(false);
@@ -66,38 +72,22 @@ export function VaultTab({
   const [decodedKeys, setDecodedKeys] =
     useState<DecodedPayAddressDetails | null>(null);
   const [showKeyInspector, setShowKeyInspector] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [copiedAddr, setCopiedAddr] = useState(false);
+  const [showBackupKey, setShowBackupKey] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Shield / Unshield quick panel
-  const [opMode, setOpMode] = useState<"shield" | "unshield">("shield");
-  const [opToken, setOpToken] = useState<"USDC" | "USDT" | "WBNB">("USDC");
-  const [opAmount, setOpAmount] = useState("50");
-  const [evmAddr, setEvmAddr] = useState(
-    suggestedEvmAddress || "0x8894E0a0c962CB723c1976a4421c95949bE2D4E3"
-  );
+  const [opMode, setOpMode] = useState<"deposit" | "withdraw">("deposit");
+  const [opToken, setOpToken] = useState<MainnetTokenSymbol>("BNB");
+  const [opAmount, setOpAmount] = useState("");
+  const [withdrawDest, setWithdrawDest] = useState(connectedAddress || "");
   const [opBusy, setOpBusy] = useState(false);
   const [opError, setOpError] = useState<string | null>(null);
-  const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
-
-  // Prover settings
-  const [proverSettings, setProverSettings] = useState<HeliaxProverSettings>({
-    backendUrl: "",
-    indexerUrl: "",
-    envioUrl: "",
-    apiKey: "",
-  });
-  const [settingsSaved, setSettingsSaved] = useState(false);
+  const [lastTxHash, setLastTxHash] = useState<string | null>(null);
 
   useEffect(() => {
-    setProverSettings(loadProverSettings());
-  }, []);
-
-  useEffect(() => {
-    if (suggestedEvmAddress) {
-      setEvmAddr(suggestedEvmAddress);
+    if (connectedAddress && !withdrawDest) {
+      setWithdrawDest(connectedAddress);
     }
-  }, [suggestedEvmAddress]);
+  }, [connectedAddress, withdrawDest]);
 
   useEffect(() => {
     if (!vault?.payAddress) {
@@ -117,15 +107,19 @@ export function VaultTab({
     };
   }, [vault?.payAddress]);
 
-  const totalShieldedUsd =
-    balances.USDC + balances.USDT + balances.WBNB * 620;
+  function copy(id: string, value: string) {
+    navigator.clipboard.writeText(value).catch(() => {});
+    setCopiedId(id);
+    onHaptic();
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+  }
 
   async function handleCreatePasskey() {
     setCreating(true);
     setVaultError(null);
     onHaptic();
     try {
-      const session = await createPasskeyAnomaVault("GioPay Private Vault");
+      const session = await createPasskeyAnomaVault("GioPay Mainnet Vault");
       onVaultChange(session);
     } catch (err) {
       setVaultError(
@@ -141,7 +135,7 @@ export function VaultTab({
     setVaultError(null);
     onHaptic();
     try {
-      const session = await createInstantAnomaVault("GioPay Instant Vault");
+      const session = await createInstantAnomaVault("GioPay Mainnet Vault");
       onVaultChange(session);
     } catch (err) {
       setVaultError(
@@ -154,64 +148,77 @@ export function VaultTab({
 
   async function handleExecuteVaultOp(e: React.FormEvent) {
     e.preventDefault();
-    const amt = Number(opAmount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setOpError("Enter a valid amount.");
-      return;
-    }
-    if (opMode === "unshield" && amt > balances[opToken]) {
-      setOpError(`Insufficient shielded ${opToken}.`);
+    const amtNum = Number(opAmount);
+    if (!Number.isFinite(amtNum) || amtNum <= 0) {
+      setOpError("Enter a real mainnet amount greater than 0.");
       return;
     }
     setOpBusy(true);
     setOpError(null);
+    setLastTxHash(null);
     onHaptic();
     try {
       let activeSession = vault;
       if (!activeSession) {
-        activeSession = await createInstantAnomaVault("GioPay Vault");
+        activeSession = await createInstantAnomaVault("GioPay Mainnet Vault");
         onVaultChange(activeSession);
       }
 
-      const cleanAddr = (evmAddr.trim().startsWith("0x")
-        ? evmAddr.trim()
-        : "0x8894E0a0c962CB723c1976a4421c95949bE2D4E3") as `0x${string}`;
-
-      if (opMode === "shield") {
-        const receipt = await executeShieldMint({
-          session: activeSession,
-          amount: amt,
+      if (opMode === "deposit") {
+        const from = connectedAddress || (await onConnectWallet());
+        const hash = await sendFromConnectedWalletMainnet({
+          from,
+          to: activeSession.stealthEvmAddress,
+          amount: opAmount,
           token: opToken,
-          sourceEvmAddress: cleanAddr,
         });
-        onRecordReceipt(receipt, { token: opToken, delta: amt });
+        setLastTxHash(hash);
+        onRecordTx({
+          id: `dep_${Date.now().toString(36)}`,
+          kind: "deposit",
+          amount: opAmount,
+          token: opToken,
+          txHash: hash,
+          targetAddress: activeSession.stealthEvmAddress,
+          memo: "Mainnet deposit to Passkey Vault",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
       } else {
-        const receipt = await executeUnshieldBurn({
-          session: activeSession,
-          amount: amt,
+        const dest = withdrawDest.trim();
+        if (!isAddress(dest)) {
+          throw new Error("Enter a valid 0x BNB Smart Chain destination address.");
+        }
+        const { hash } = await sendFromLocalKeyMainnet({
+          privateKeyHex: activeSession.stealthPrivateKeyHex,
+          to: dest as Address,
+          amount: opAmount,
           token: opToken,
-          destinationEvmAddress: cleanAddr,
         });
-        onRecordReceipt(receipt, { token: opToken, delta: -amt });
+        setLastTxHash(hash);
+        onRecordTx({
+          id: `wd_${Date.now().toString(36)}`,
+          kind: "withdraw",
+          amount: opAmount,
+          token: opToken,
+          txHash: hash,
+          targetAddress: dest as Address,
+          memo: "Mainnet withdrawal from Passkey Vault",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
       }
     } catch (err) {
-      setOpError(err instanceof Error ? err.message : "Operation failed.");
+      setOpError(err instanceof Error ? err.message : "Mainnet transfer failed.");
     } finally {
       setOpBusy(false);
     }
   }
 
-  function handleSaveProver(e: React.FormEvent) {
-    e.preventDefault();
-    saveProverSettings(proverSettings);
-    setSettingsSaved(true);
-    setTimeout(() => setSettingsSaved(false), 2000);
-  }
-
   return (
     <div className="space-y-5">
       <div className="grid gap-5 lg:grid-cols-12">
-        {/* Left: Apple Cash Virtual Titanium Wallet Card */}
+        {/* Left: Apple Wallet Live Mainnet Card */}
         <div className="space-y-4 lg:col-span-6">
           <div className="wallet-card relative overflow-hidden rounded-[28px] p-6 text-white">
             <div className="flex items-center justify-between">
@@ -221,83 +228,93 @@ export function VaultTab({
                 </div>
                 <div>
                   <p className="text-sm font-semibold tracking-tight">
-                    GioPay Shielded Card
+                    GioPay Mainnet Vault
                   </p>
                   <p className="text-[11px] text-white/60">
-                    AnomaPay ARM · BNB Smart Chain
+                    BSC Mainnet (56) · Live On-Chain Balance
                   </p>
                 </div>
               </div>
-              <span className="rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
-                {vault
-                  ? vault.origin === "passkey-prf"
-                    ? "Passkey PRF"
-                    : vault.origin === "passkey-derived"
-                      ? "Passkey Vault"
-                      : "Local Keyring"
-                  : "Not Initialized"}
-              </span>
+              <button
+                type="button"
+                onClick={() => onRefreshBalances()}
+                disabled={loadingBalances || !vault}
+                className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/90 hover:bg-white/15 disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${loadingBalances ? "animate-spin" : ""}`}
+                />
+                <span>Refresh</span>
+              </button>
             </div>
 
             <div className="mt-7">
-              <p className="text-xs text-white/60">Shielded Balance</p>
+              <p className="text-xs text-white/60">
+                Real BSC Mainnet Balance (Chainlink Oracle)
+              </p>
               <p className="tabular-nums mt-1 text-4xl font-semibold tracking-tight">
-                $
-                {totalShieldedUsd.toLocaleString("en-US", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
+                {vault
+                  ? vaultBalances
+                    ? `$${vaultBalances.totalUsd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : "Loading..."
+                  : "$0.00"}
               </p>
             </div>
 
             <div className="mt-6 grid grid-cols-3 gap-2">
               <div className="rounded-2xl bg-white/8 p-3">
-                <p className="text-[11px] text-white/60">USDC</p>
+                <p className="text-[11px] text-white/60">BNB</p>
                 <p className="tabular-nums mt-0.5 text-sm font-semibold">
-                  {balances.USDC.toFixed(2)}
+                  {vaultBalances ? vaultBalances.bnb.toFixed(5) : "0.00000"}
                 </p>
               </div>
               <div className="rounded-2xl bg-white/8 p-3">
                 <p className="text-[11px] text-white/60">USDT</p>
                 <p className="tabular-nums mt-0.5 text-sm font-semibold">
-                  {balances.USDT.toFixed(2)}
+                  {vaultBalances ? vaultBalances.usdt.toFixed(2) : "0.00"}
                 </p>
               </div>
               <div className="rounded-2xl bg-white/8 p-3">
-                <p className="text-[11px] text-white/60">WBNB</p>
+                <p className="text-[11px] text-white/60">USDC</p>
                 <p className="tabular-nums mt-0.5 text-sm font-semibold">
-                  {balances.WBNB.toFixed(3)}
+                  {vaultBalances ? vaultBalances.usdc.toFixed(2) : "0.00"}
                 </p>
               </div>
             </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-4 text-[11px] text-white/65">
               <span>
-                BSC Protocol Adapter:{" "}
-                <span className="font-mono text-white/90">
+                AnomaPay Adapter:{" "}
+                <a
+                  href={`${BSCSCAN_ADDR_BASE}${ANOMA_BSC_PROTOCOL_ADAPTER}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono text-white/90 hover:underline"
+                >
                   {ANOMA_BSC_PROTOCOL_ADAPTER.slice(0, 8)}...
                   {ANOMA_BSC_PROTOCOL_ADAPTER.slice(-6)}
-                </span>
+                </a>
               </span>
               <span className="text-emerald-300">
                 {protocolAdapter?.live
-                  ? `Live · ${(protocolAdapter.bytecodeBytes / 1024).toFixed(1)} KB`
+                  ? `BNB $${protocolAdapter.bnbUsdPrice.toFixed(2)}`
                   : "BSC Mainnet"}
               </span>
             </div>
           </div>
 
-          {/* Passkey Keyring Actions */}
+          {/* Passkey Vault Addresses & Self-Custodial Backup */}
           <div className="apple-surface rounded-3xl p-5">
             {!vault ? (
               <div className="space-y-3">
                 <h3 className="text-base font-semibold tracking-tight">
-                  Activate Your 4-Key AnomaPay Vault
+                  Create Your Real Mainnet Passkey Vault
                 </h3>
                 <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                  Derive your Authority, Discovery, Encryption, and Nullifier keys
-                  locally using FaceID, TouchID, or Windows Hello — powered by
-                  official <code className="font-mono">@anomaorg/anoma-app-sdk</code>.
+                  Generates a self-custodial 4-key AnomaPay keyring (
+                  <code className="font-mono">@anomaorg/anoma-app-sdk</code>) +
+                  isolated BSC Mainnet stealth address starting at exact on-chain{" "}
+                  <strong>$0.00</strong>.
                 </p>
                 <div className="flex flex-wrap gap-2.5 pt-1">
                   <button
@@ -328,33 +345,62 @@ export function VaultTab({
                 ) : null}
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-4">
+                {/* Real Mainnet BSC Stealth Address */}
                 <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-semibold text-[var(--green)]">
-                      135-Byte Anoma Pay Address Active
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--ink-primary)]">
+                      Vault BSC Mainnet Address (Deposit BNB / USDT / USDC)
                     </p>
-                    <p className="mt-0.5 font-mono text-xs text-[var(--ink-secondary)]">
-                      {vault.payAddress.slice(0, 28)}...{vault.payAddress.slice(-14)}
+                    <a
+                      href={`${BSCSCAN_ADDR_BASE}${vault.stealthEvmAddress}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-0.5 inline-flex items-center gap-1 font-mono text-xs text-[var(--accent)] hover:underline"
+                    >
+                      <span>
+                        {vault.stealthEvmAddress.slice(0, 14)}...
+                        {vault.stealthEvmAddress.slice(-10)}
+                      </span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copy("evm", vault.stealthEvmAddress)}
+                    className="apple-btn-secondary flex h-9 shrink-0 items-center gap-1 rounded-xl px-3 text-xs"
+                  >
+                    {copiedId === "evm" ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--green)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{copiedId === "evm" ? "Copied" : "Copy 0x"}</span>
+                  </button>
+                </div>
+
+                {/* 135-Byte Anoma Pay Address */}
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--green)]">
+                      135-Byte AnomaPay Address (CRC32 Verified)
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-xs text-[var(--ink-secondary)]">
+                      {vault.payAddress.slice(0, 26)}...{vault.payAddress.slice(-12)}
                     </p>
                   </div>
-                  <div className="flex gap-1.5">
+                  <div className="flex shrink-0 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(vault.payAddress).catch(() => {});
-                        setCopiedAddr(true);
-                        onHaptic();
-                        setTimeout(() => setCopiedAddr(false), 1800);
-                      }}
+                      onClick={() => copy("pay", vault.payAddress)}
                       className="apple-btn-secondary flex h-9 items-center gap-1 rounded-xl px-3 text-xs"
                     >
-                      {copiedAddr ? (
+                      {copiedId === "pay" ? (
                         <Check className="h-3.5 w-3.5 text-[var(--green)]" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
-                      <span>{copiedAddr ? "Copied" : "Copy"}</span>
+                      <span>{copiedId === "pay" ? "Copied" : "Copy"}</span>
                     </button>
                     <button
                       type="button"
@@ -397,54 +443,110 @@ export function VaultTab({
                         {decodedKeys.nullifierKeyCommitmentHex.slice(0, 22)}...
                       </span>
                     </div>
-                    <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-2">
-                      <span className="text-[var(--green)]">CRC32 Checksum Verified (135B)</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearSavedVaultSession();
-                          onVaultChange(null);
-                        }}
-                        className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--red)]"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        <span>Reset</span>
-                      </button>
-                    </div>
                   </div>
                 ) : null}
+
+                {/* Self-Custodial Private Key Backup (Critical for real mainnet funds!) */}
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                      <AlertTriangle className="h-3.5 w-3.5 text-[var(--amber)]" />
+                      <span>Self-Custodial Backup Key</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowBackupKey((v) => !v)}
+                      className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+                    >
+                      {showBackupKey ? (
+                        <>
+                          <EyeOff className="h-3.5 w-3.5" />
+                          <span>Hide</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Reveal Key</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--ink-secondary)]">
+                    Back up this key before depositing real mainnet funds so you
+                    can always import this vault into Rabby or MetaMask.
+                  </p>
+                  {showBackupKey ? (
+                    <div className="mt-2.5 space-y-2">
+                      <p className="break-all rounded-xl bg-[var(--bg-elevated)] p-2.5 font-mono text-[11px] text-[var(--ink-primary)]">
+                        {vault.stealthPrivateKeyHex}
+                      </p>
+                      <div className="flex items-center justify-between">
+                        <button
+                          type="button"
+                          onClick={() => copy("pk", vault.stealthPrivateKeyHex)}
+                          className="apple-btn-secondary inline-flex h-8 items-center gap-1 rounded-xl px-3 text-[11px]"
+                        >
+                          {copiedId === "pk" ? (
+                            <Check className="h-3 w-3 text-[var(--green)]" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedId === "pk" ? "Copied Key" : "Copy Private Key"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearSavedVaultSession();
+                            onVaultChange(null);
+                          }}
+                          className="text-[11px] font-medium text-[var(--red)] hover:underline"
+                        >
+                          Clear Local Vault
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
               </div>
             )}
           </div>
         </div>
 
-        {/* Right: Shield / Unshield Operations + Heliax Prover Drawer */}
+        {/* Right: Real BSC Mainnet Deposit & Withdraw */}
         <div className="space-y-4 lg:col-span-6">
           <div className="apple-surface rounded-3xl p-5 sm:p-6">
             <div className="grid grid-cols-2 rounded-2xl bg-[var(--bg-subtle)] p-1 text-xs font-semibold">
               <button
                 type="button"
-                onClick={() => setOpMode("shield")}
+                onClick={() => {
+                  setOpMode("deposit");
+                  setOpError(null);
+                }}
                 className={`flex h-10 items-center justify-center gap-1.5 rounded-xl transition ${
-                  opMode === "shield"
+                  opMode === "deposit"
                     ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
                     : "text-[var(--ink-secondary)]"
                 }`}
               >
                 <ArrowDownLeft className="h-4 w-4 text-[var(--green)]" />
-                <span>Shield (Mint)</span>
+                <span>Deposit Mainnet</span>
               </button>
               <button
                 type="button"
-                onClick={() => setOpMode("unshield")}
+                onClick={() => {
+                  setOpMode("withdraw");
+                  setOpError(null);
+                }}
                 className={`flex h-10 items-center justify-center gap-1.5 rounded-xl transition ${
-                  opMode === "unshield"
+                  opMode === "withdraw"
                     ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
                     : "text-[var(--ink-secondary)]"
                 }`}
               >
                 <ArrowUpRight className="h-4 w-4 text-[var(--accent)]" />
-                <span>Unshield (Burn)</span>
+                <span>Withdraw Mainnet</span>
               </button>
             </div>
 
@@ -457,34 +559,55 @@ export function VaultTab({
                   value={opAmount}
                   onChange={(e) => setOpAmount(e.target.value)}
                   className="apple-input tabular-nums h-12 flex-1 rounded-2xl px-4 text-xl font-semibold"
-                  placeholder="50"
+                  placeholder="0.00"
                 />
                 <select
                   value={opToken}
                   onChange={(e) =>
-                    setOpToken(e.target.value as "USDC" | "USDT" | "WBNB")
+                    setOpToken(e.target.value as MainnetTokenSymbol)
                   }
                   className="apple-input h-12 rounded-2xl px-3.5 text-sm font-semibold"
                 >
-                  <option value="USDC">USDC</option>
+                  <option value="BNB">BNB</option>
                   <option value="USDT">USDT</option>
-                  <option value="WBNB">WBNB</option>
+                  <option value="USDC">USDC</option>
                 </select>
               </div>
 
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-                  {opMode === "shield"
-                    ? "Source Public BNB Address"
-                    : "Destination Public BNB Address"}
-                </label>
-                <input
-                  type="text"
-                  value={evmAddr}
-                  onChange={(e) => setEvmAddr(e.target.value)}
-                  className="apple-input h-11 w-full rounded-2xl px-4 font-mono text-xs"
-                />
-              </div>
+              {opMode === "withdraw" ? (
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+                    Destination 0x BSC Mainnet Address
+                  </label>
+                  <input
+                    type="text"
+                    value={withdrawDest}
+                    onChange={(e) => setWithdrawDest(e.target.value)}
+                    placeholder="0x... destination wallet"
+                    className="apple-input h-11 w-full rounded-2xl px-4 font-mono text-xs"
+                  />
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--ink-secondary)]">
+                  Transfers real {opToken} on BNB Smart Chain Mainnet from your
+                  connected wallet directly into your isolated GioPay Vault.
+                </p>
+              )}
+
+              {lastTxHash ? (
+                <div className="flex items-center justify-between rounded-2xl bg-[var(--green-soft)] px-4 py-3 text-xs font-medium text-[var(--green)]">
+                  <span>Confirmed on BSC Mainnet!</span>
+                  <a
+                    href={`${BSCSCAN_TX_BASE}${lastTxHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 underline"
+                  >
+                    <span>View BscScan</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              ) : null}
 
               {opError ? (
                 <p className="text-xs text-[var(--red)]">{opError}</p>
@@ -502,181 +625,93 @@ export function VaultTab({
                 )}
                 <span>
                   {opBusy
-                    ? "Executing ARM Resource Machine..."
-                    : opMode === "shield"
-                      ? `Shield ${opAmount || "0"} ${opToken} Into AnomaPay`
-                      : `Unshield ${opAmount || "0"} ${opToken} To BNB Chain`}
+                    ? "Waiting for BSC Mainnet..."
+                    : opMode === "deposit"
+                      ? `Deposit ${opAmount || "0"} ${opToken} on Mainnet`
+                      : `Withdraw ${opAmount || "0"} ${opToken} on Mainnet`}
                 </span>
               </button>
             </form>
 
-            {/* Honest Prover Disclosure + Settings Toggle */}
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-4 text-xs">
-              <button
-                type="button"
-                onClick={() => setShowSettings((v) => !v)}
-                className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-              >
-                <Settings2 className="h-3.5 w-3.5" />
-                <span>
-                  {proverSettings.backendUrl
-                    ? "Heliax Prover Configured"
-                    : "Plug in Heliax Prover (Judges)"}
-                </span>
-              </button>
+              <span className="text-[var(--ink-secondary)]">
+                Need full ZK shielded pool swaps?
+              </span>
               <a
                 href="https://anomapay.app"
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
               >
-                <span>Open AnomaPay Live</span>
+                <span>Open AnomaPay App</span>
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             </div>
-
-            {showSettings ? (
-              <form
-                onSubmit={handleSaveProver}
-                className="mt-3 space-y-2.5 rounded-2xl bg-[var(--bg-inset)] p-4 text-xs"
-              >
-                <p className="leading-relaxed text-[var(--ink-secondary)]">
-                  Client-side ARM cryptography runs live in Rust-WASM. Because
-                  Heliax&apos;s hosted Risc0 proving relayer requires partner
-                  credentials, paste your endpoint here to broadcast live proofs:
-                </p>
-                <input
-                  type="url"
-                  value={proverSettings.backendUrl}
-                  onChange={(e) =>
-                    setProverSettings({
-                      ...proverSettings,
-                      backendUrl: e.target.value,
-                    })
-                  }
-                  placeholder="Heliax Backend URL (e.g. https://...)"
-                  className="apple-input h-10 w-full rounded-xl px-3 font-mono text-xs"
-                />
-                <input
-                  type="password"
-                  value={proverSettings.apiKey}
-                  onChange={(e) =>
-                    setProverSettings({
-                      ...proverSettings,
-                      apiKey: e.target.value,
-                    })
-                  }
-                  placeholder="Optional Bearer / API Key"
-                  className="apple-input h-10 w-full rounded-xl px-3 font-mono text-xs"
-                />
-                <button
-                  type="submit"
-                  className="apple-btn-secondary h-9 w-full rounded-xl text-xs font-semibold"
-                >
-                  {settingsSaved ? "Saved Prover Settings" : "Save Endpoint"}
-                </button>
-              </form>
-            ) : null}
           </div>
         </div>
       </div>
 
-      {/* Shielded Cryptographic Activity Ledger */}
+      {/* Confirmed BSC Mainnet Transaction History */}
       <div className="apple-surface rounded-3xl p-5 sm:p-6">
         <div className="flex items-center justify-between">
           <div>
             <h3 className="text-base font-semibold tracking-tight">
-              Verified ARM Shielded Activity
+              Confirmed BSC Mainnet Activity
             </h3>
             <p className="text-xs text-[var(--ink-secondary)]">
-              Every action generates a real ActionTree digest and secp256k1
-              authority signature via <code className="font-mono">@anomaorg/arm-bindings</code>.
+              Only real transactions confirmed on BNB Smart Chain Mainnet appear here.
             </p>
           </div>
           <span className="tabular-nums text-xs text-[var(--ink-tertiary)]">
-            {receipts.length} proofs
+            {history.length} txs
           </span>
         </div>
 
-        {receipts.length === 0 ? (
+        {history.length === 0 ? (
           <p className="mt-4 rounded-2xl bg-[var(--bg-inset)] p-5 text-center text-xs text-[var(--ink-secondary)]">
-            No shielded receipts yet. Shield funds above, create a gift link, or
-            run a Chat Pay command to inspect your live ARM cryptographic proof.
+            No mainnet transactions recorded yet. Fund a gift link, split a
+            bill, or deposit real BNB/USDT above to see confirmed BscScan hashes.
           </p>
         ) : (
           <div className="mt-4 divide-y divide-[var(--border-hairline)]">
-            {receipts.map((r) => {
-              const isExpanded = expandedReceipt === r.id;
-              return (
-                <div key={r.id} className="py-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedReceipt(isExpanded ? null : r.id)
-                    }
-                    className="flex w-full items-center justify-between gap-3 text-left"
+            {history.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-3 py-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold capitalize">
+                    {item.kind} · {item.memo}
+                  </p>
+                  <a
+                    href={`${BSCSCAN_TX_BASE}${item.txHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-mono text-xs text-[var(--accent)] hover:underline"
                   >
-                    <div>
-                      <p className="text-sm font-semibold capitalize">
-                        {r.kind} · {r.recipientLabel}
-                      </p>
-                      <p className="text-xs text-[var(--ink-tertiary)]">
-                        {r.memo} · {r.resourceCount} ARM resource
-                        {r.resourceCount > 1 ? "s" : ""}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <div className="text-right">
-                        <p
-                          className={`tabular-nums text-sm font-semibold ${
-                            r.kind === "shield" || r.kind === "claim"
-                              ? "text-[var(--green)]"
-                              : "text-[var(--ink-primary)]"
-                          }`}
-                        >
-                          {r.kind === "shield" || r.kind === "claim" ? "+" : "-"}
-                          {r.amount} {r.token}
-                        </p>
-                        <p className="font-mono text-[10px] text-[var(--ink-tertiary)]">
-                          {r.actionTreeRootHex.slice(0, 12)}...
-                        </p>
-                      </div>
-                      {isExpanded ? (
-                        <ChevronUp className="h-4 w-4 text-[var(--ink-tertiary)]" />
-                      ) : (
-                        <ChevronDown className="h-4 w-4 text-[var(--ink-tertiary)]" />
-                      )}
-                    </div>
-                  </button>
-
-                  {isExpanded ? (
-                    <div className="mt-3 space-y-1.5 rounded-2xl bg-[var(--bg-inset)] p-3.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                      <div className="flex justify-between gap-4">
-                        <span>ActionTree Root</span>
-                        <span className="truncate text-[var(--ink-primary)]">
-                          {r.actionTreeRootHex}
-                        </span>
-                      </div>
-                      <div className="flex justify-between gap-4">
-                        <span>Authority Signature</span>
-                        <span className="truncate text-[var(--ink-primary)]">
-                          {r.authorizationSigHex.slice(0, 36)}...
-                        </span>
-                      </div>
-                      <div className="flex justify-between gap-4">
-                        <span>Nullifier Commitment</span>
-                        <span className="truncate text-[var(--ink-primary)]">
-                          {r.nullifierCommitmentHex.slice(0, 36)}...
-                        </span>
-                      </div>
-                      <p className="pt-1.5 font-sans text-[11px] text-[var(--ink-tertiary)]">
-                        {r.backendNote}
-                      </p>
-                    </div>
-                  ) : null}
+                    <span>
+                      {item.txHash.slice(0, 14)}...{item.txHash.slice(-8)}
+                    </span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                 </div>
-              );
-            })}
+                <div className="shrink-0 text-right">
+                  <p
+                    className={`tabular-nums text-sm font-semibold ${
+                      item.kind === "deposit" || item.kind === "claim"
+                        ? "text-[var(--green)]"
+                        : "text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    {item.kind === "deposit" || item.kind === "claim" ? "+" : "-"}
+                    {item.amount} {item.token}
+                  </p>
+                  <p className="text-[10px] text-[var(--ink-tertiary)]">
+                    BSC Mainnet
+                  </p>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>

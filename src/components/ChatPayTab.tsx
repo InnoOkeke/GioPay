@@ -1,9 +1,11 @@
 "use client";
 
 import { useState } from "react";
+import { isAddress, type Address } from "viem";
 import {
   ArrowUp,
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -17,14 +19,17 @@ import {
   type ParsedChatIntent,
 } from "@/lib/chatParser";
 import {
-  executeShieldMint,
-  executeShieldedTransferOrSplit,
-  executeUnshieldBurn,
-  type ShieldedBalances,
-  type ShieldedReceipt,
+  createFundedMainnetEnvelopes,
+  type MainnetTxRecord,
   type VaultSession,
 } from "@/lib/anomaEngine";
-import { auditBnbWallet, type WalletXRayReport } from "@/lib/bsc";
+import {
+  BSCSCAN_TX_BASE,
+  auditBnbWallet,
+  sendFromConnectedWalletMainnet,
+  sendFromLocalKeyMainnet,
+  type WalletXRayReport,
+} from "@/lib/bsc";
 import {
   buildTelegramShareUrl,
   buildWhatsAppShareUrl,
@@ -41,6 +46,7 @@ interface ChatMessage {
   intent?: ParsedChatIntent;
   executed?: boolean;
   resultNote?: string;
+  txHash?: string;
   shareUrl?: string;
   shareText?: string;
   claimPayload?: ClaimEnvelopeLink;
@@ -48,12 +54,11 @@ interface ChatMessage {
 }
 
 interface ChatPayTabProps {
-  balances: ShieldedBalances;
+  connectedAddress: Address | null;
+  onConnectWallet: () => Promise<Address>;
   onEnsureVault: () => Promise<VaultSession>;
-  onRecordReceipt: (
-    receipt: ShieldedReceipt,
-    deltaToken?: { token: "USDC" | "USDT" | "WBNB"; delta: number }
-  ) => void;
+  onRecordTx: (record: MainnetTxRecord) => void;
+  onRefreshBalances: () => Promise<void>;
   onXRayComplete: (report: WalletXRayReport) => void;
   onOpenClaimPreview: (link: ClaimEnvelopeLink) => void;
   onOpenPayPreview: (link: PaymentRequestLink) => void;
@@ -61,9 +66,11 @@ interface ChatPayTabProps {
 }
 
 export function ChatPayTab({
-  balances,
+  connectedAddress,
+  onConnectWallet,
   onEnsureVault,
-  onRecordReceipt,
+  onRecordTx,
+  onRefreshBalances,
   onXRayComplete,
   onOpenClaimPreview,
   onOpenPayPreview,
@@ -75,7 +82,7 @@ export function ChatPayTab({
     {
       id: "welcome",
       role: "assistant",
-      text: "Tell me what you want to do in plain English — like splitting a bill on WhatsApp, gifting USDC privately, or checking any BNB wallet's exposure. Everything parses locally in your browser with zero prompt leakage.",
+      text: "Type any BNB Smart Chain Mainnet action in plain English — like funding a 0.002 BNB WhatsApp gift envelope, splitting USDT across friends, depositing into your Passkey Vault, or scanning your wallet exposure. Every execution runs live on BSC Mainnet (56).",
     },
   ]);
 
@@ -84,18 +91,16 @@ export function ChatPayTab({
     if (!text) return;
     onHaptic();
     const parsed = parseChatCommand(text);
-    const userMsg: ChatMessage = {
-      id: `u_${Date.now()}`,
-      role: "user",
-      text,
-    };
-    const botMsg: ChatMessage = {
-      id: `a_${Date.now() + 1}`,
-      role: "assistant",
-      text: parsed.summary,
-      intent: parsed,
-    };
-    setMessages((prev) => [...prev, userMsg, botMsg]);
+    setMessages((prev) => [
+      ...prev,
+      { id: `u_${Date.now()}`, role: "user", text },
+      {
+        id: `a_${Date.now() + 1}`,
+        role: "assistant",
+        text: parsed.summary,
+        intent: parsed,
+      },
+    ]);
     setInput("");
   }
 
@@ -108,8 +113,12 @@ export function ChatPayTab({
           ? window.location.origin
           : "https://giopay.vercel.app";
 
-      if (intent.kind === "xray" && intent.recipientAddress) {
-        const report = await auditBnbWallet(intent.recipientAddress, "mainnet");
+      if (intent.kind === "xray") {
+        const target =
+          intent.recipientAddress ||
+          connectedAddress ||
+          (await onConnectWallet());
+        const report = await auditBnbWallet(target);
         onXRayComplete(report);
         setMessages((prev) =>
           prev.map((m) =>
@@ -117,59 +126,7 @@ export function ChatPayTab({
               ? {
                   ...m,
                   executed: true,
-                  resultNote: `Exposure Score: ${report.exposureScore}/100 (${report.exposureGrade}) · $${report.totalVisibleUsd.toLocaleString("en-US", { maximumFractionDigits: 2 })} visible across ${report.txCount.toLocaleString()} public txs. Switched full breakdown to X-Ray.`,
-                }
-              : m
-          )
-        );
-        return;
-      }
-
-      const session = await onEnsureVault();
-
-      if (intent.kind === "shield") {
-        const receipt = await executeShieldMint({
-          session,
-          amount: intent.amount,
-          token: intent.token,
-          sourceEvmAddress: "0x8894E0a0c962CB723c1976a4421c95949bE2D4E3",
-          memo: `Shielded ${intent.amount} ${intent.token} via Chat Pay`,
-        });
-        onRecordReceipt(receipt, { token: intent.token, delta: intent.amount });
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? {
-                  ...m,
-                  executed: true,
-                  resultNote: `Shielded +${intent.amount} ${intent.token} into your Passkey Vault · ARM Root ${receipt.actionTreeRootHex.slice(0, 14)}...`,
-                }
-              : m
-          )
-        );
-        return;
-      }
-
-      if (intent.kind === "unshield") {
-        if (intent.amount > balances[intent.token]) {
-          throw new Error(`Not enough shielded ${intent.token} in vault.`);
-        }
-        const receipt = await executeUnshieldBurn({
-          session,
-          amount: intent.amount,
-          token: intent.token,
-          destinationEvmAddress:
-            (intent.recipientAddress as `0x${string}`) ||
-            "0x8894E0a0c962CB723c1976a4421c95949bE2D4E3",
-        });
-        onRecordReceipt(receipt, { token: intent.token, delta: -intent.amount });
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? {
-                  ...m,
-                  executed: true,
-                  resultNote: `Unshield burn proof built for ${intent.amount} ${intent.token} · ARM Root ${receipt.actionTreeRootHex.slice(0, 14)}...`,
+                  resultNote: `Live BSC Mainnet Exposure: ${report.exposureScore}/100 (${report.exposureGrade}) · $${report.totalVisibleUsd.toLocaleString("en-US", { maximumFractionDigits: 2 })} across ${report.txCount.toLocaleString()} txs (Block #${report.blockNumber.toLocaleString()}).`,
                 }
               : m
           )
@@ -178,13 +135,15 @@ export function ChatPayTab({
       }
 
       if (intent.kind === "request") {
+        const session = await onEnsureVault();
         const payload: PaymentRequestLink = {
-          v: 1,
+          v: 2,
           handle: "@giopay",
           payAddress: session.payAddress,
-          amount: intent.amount,
+          stealthEvmAddress: session.stealthEvmAddress,
+          amount: Number(intent.amount) > 0 ? intent.amount : undefined,
           token: intent.token,
-          memo: intent.memo || "Private request",
+          memo: intent.memo || "Private BSC Mainnet request",
         };
         const url = encodeRequestLink(origin, payload);
         setMessages((prev) =>
@@ -193,9 +152,9 @@ export function ChatPayTab({
               ? {
                   ...m,
                   executed: true,
-                  resultNote: `Private payment request link generated for ${intent.amount} ${intent.token}.`,
+                  resultNote: `Mainnet request link generated targeting your isolated Passkey Vault (${session.stealthEvmAddress.slice(0, 8)}...).`,
                   shareUrl: url,
-                  shareText: `Pay me ${intent.amount} ${intent.token} privately via GioPay (${payload.memo})`,
+                  shareText: `Pay me ${intent.amount} ${intent.token} on BNB Smart Chain via GioPay`,
                   payPayload: payload,
                 }
               : m
@@ -204,53 +163,157 @@ export function ChatPayTab({
         return;
       }
 
-      // Send, Gift, or Split
-      if (intent.amount > balances[intent.token]) {
-        throw new Error(
-          `Insufficient shielded ${intent.token} (${balances[intent.token]} available). Ask me to "Shield ${intent.amount} ${intent.token}" first!`
+      if (intent.kind === "deposit") {
+        const from = connectedAddress || (await onConnectWallet());
+        const session = await onEnsureVault();
+        const hash = await sendFromConnectedWalletMainnet({
+          from,
+          to: session.stealthEvmAddress,
+          amount: intent.amount,
+          token: intent.token,
+        });
+        onRecordTx({
+          id: `dep_${Date.now().toString(36)}`,
+          kind: "deposit",
+          amount: intent.amount,
+          token: intent.token,
+          txHash: hash,
+          targetAddress: session.stealthEvmAddress,
+          memo: "Vault deposit via Chat Pay",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  executed: true,
+                  txHash: hash,
+                  resultNote: `Deposited ${intent.amount} ${intent.token} into your Passkey Vault on BSC Mainnet.`,
+                }
+              : m
+          )
         );
+        return;
       }
 
-      const count = intent.kind === "split" ? intent.splitCount || 4 : 1;
+      if (intent.kind === "withdraw") {
+        const session = await onEnsureVault();
+        const dest =
+          intent.recipientAddress ||
+          connectedAddress ||
+          (await onConnectWallet());
+        const { hash } = await sendFromLocalKeyMainnet({
+          privateKeyHex: session.stealthPrivateKeyHex,
+          to: dest as Address,
+          amount: intent.amount,
+          token: intent.token,
+        });
+        onRecordTx({
+          id: `wd_${Date.now().toString(36)}`,
+          kind: "withdraw",
+          amount: intent.amount,
+          token: intent.token,
+          txHash: hash,
+          targetAddress: dest as Address,
+          memo: "Vault withdraw via Chat Pay",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  executed: true,
+                  txHash: hash,
+                  resultNote: `Withdrew ${intent.amount} ${intent.token} from your Passkey Vault on BSC Mainnet.`,
+                }
+              : m
+          )
+        );
+        return;
+      }
+
+      if (intent.kind === "send" && intent.recipientAddress && isAddress(intent.recipientAddress)) {
+        const from = connectedAddress || (await onConnectWallet());
+        const hash = await sendFromConnectedWalletMainnet({
+          from,
+          to: intent.recipientAddress as Address,
+          amount: intent.amount,
+          token: intent.token,
+        });
+        onRecordTx({
+          id: `send_${Date.now().toString(36)}`,
+          kind: "send",
+          amount: intent.amount,
+          token: intent.token,
+          txHash: hash,
+          targetAddress: intent.recipientAddress as Address,
+          memo: intent.memo || "Chat Pay direct send",
+          createdAt: new Date().toISOString(),
+        });
+        await onRefreshBalances();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  executed: true,
+                  txHash: hash,
+                  resultNote: `Sent ${intent.amount} ${intent.token} on BSC Mainnet.`,
+                }
+              : m
+          )
+        );
+        return;
+      }
+
+      // Gift or Split on Real BSC Mainnet
+      const from = connectedAddress || (await onConnectWallet());
+      const session = await onEnsureVault();
+      const count = intent.kind === "split" ? intent.splitCount || 2 : 1;
       const each =
         intent.kind === "split"
-          ? intent.perPersonAmount || Number((intent.amount / count).toFixed(2))
+          ? intent.perPersonAmount ||
+            Number((Number(intent.amount) / count).toFixed(6)).toString()
           : intent.amount;
 
       const recipients = Array.from({ length: count }, (_, idx) => ({
-        label:
-          count === 1
-            ? intent.recipientLabel || "Private Recipient"
-            : `Friend #${idx + 1}`,
+        label: count === 1 ? "Private Gift Recipient" : `Friend #${idx + 1}`,
         amount: each,
       }));
 
-      const { receipt, encryptedEnvelopes } = await executeShieldedTransferOrSplit({
+      const { envelopes, records } = await createFundedMainnetEnvelopes({
         session,
-        kind: intent.kind === "split" ? "split" : intent.kind === "gift" ? "gift" : "send",
-        totalAmount: intent.amount,
+        fundingSource: "connected",
+        connectedAddress: from,
         token: intent.token,
         recipients,
         memo: intent.memo || intent.headline,
       });
 
-      onRecordReceipt(receipt, { token: intent.token, delta: -intent.amount });
+      records.forEach((r) => onRecordTx(r));
+      await onRefreshBalances();
 
-      const firstEnv = encryptedEnvelopes[0];
+      const firstEnv = envelopes[0];
       const claimPayload: ClaimEnvelopeLink = {
-        v: 1,
+        v: 2,
         kind: intent.kind === "split" ? "split" : "gift",
-        id: receipt.id,
+        id: `chat_${Date.now().toString(36)}`,
         amount: firstEnv.amount,
-        token: intent.token,
+        token: firstEnv.token,
         memo: intent.memo || intent.headline,
-        senderAlias: "GioPay Chat",
+        senderAlias: "GioPay Sender",
+        stealthAddress: firstEnv.stealthAddress,
+        fundingTxHash: firstEnv.fundingTxHash,
         slotIndex: 1,
         totalSlots: count,
         ciphertext: firstEnv.ciphertext,
-        ephemeralKeyHex: firstEnv.ephemeralKeyHex,
-        actionDigest: receipt.actionTreeRootHex,
-        createdAt: receipt.createdAt,
+        linkSecretHex: firstEnv.linkSecretHex,
+        actionDigest: firstEnv.actionTreeRootHex,
+        createdAt: new Date().toISOString(),
       };
       const shareUrl = encodeClaimLink(origin, claimPayload);
 
@@ -260,19 +323,20 @@ export function ChatPayTab({
             ? {
                 ...m,
                 executed: true,
+                txHash: firstEnv.fundingTxHash,
                 resultNote:
                   count > 1
-                    ? `Atomic ${count}-way ARM ActionTree signed (${each} ${intent.token} each). Share link #1 below or view all in Pay.`
-                    : `Sealed ${intent.amount} ${intent.token} with ARM Root ${receipt.actionTreeRootHex.slice(0, 14)}...`,
+                    ? `Funded ${count} mainnet stealth split envelopes (${each} ${intent.token} each). Share link #1 below.`
+                    : `Funded ${firstEnv.amount} ${firstEnv.token} gift envelope on BSC Mainnet.`,
                 shareUrl,
-                shareText: `Claim ${firstEnv.amount} ${intent.token} privately via GioPay (${claimPayload.memo})`,
+                shareText: `Claim ${firstEnv.amount} ${firstEnv.token} on BNB Smart Chain via GioPay`,
                 claimPayload,
               }
             : m
         )
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Action failed.";
+      const msg = err instanceof Error ? err.message : "Mainnet action failed.";
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId ? { ...m, resultNote: `Error: ${msg}` } : m
@@ -292,16 +356,15 @@ export function ChatPayTab({
           </div>
           <div>
             <h2 className="text-base font-semibold tracking-tight">
-              Chat Pay Concierge
+              Chat Pay Mainnet Concierge
             </h2>
             <p className="text-xs text-[var(--ink-secondary)]">
-              100% local intent parsing · Zero third-party AI telemetry
+              100% local intent parsing · Executes live on BNB Smart Chain Mainnet
             </p>
           </div>
         </div>
       </div>
 
-      {/* Message Feed */}
       <div className="my-4 max-h-[460px] space-y-4 overflow-y-auto pr-1">
         {messages.map((msg) => (
           <div
@@ -320,14 +383,13 @@ export function ChatPayTab({
               {msg.text}
             </div>
 
-            {/* Apple Pay Inline Confirm Sheet */}
             {msg.intent && msg.intent.kind !== "help" ? (
               <div className="animate-sheet-in mt-2.5 w-full max-w-lg rounded-3xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-4 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold">
                     {msg.intent.headline}
                   </span>
-                  {msg.intent.amount > 0 ? (
+                  {Number(msg.intent.amount) > 0 ? (
                     <span className="tabular-nums rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-semibold text-[var(--accent)]">
                       {msg.intent.amount} {msg.intent.token}
                     </span>
@@ -347,7 +409,7 @@ export function ChatPayTab({
                   <div className="flex gap-2">
                     <EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--green)]" />
                     <span className="text-[var(--ink-secondary)]">
-                      <strong className="text-[var(--green)]">AnomaPay: </strong>
+                      <strong className="text-[var(--green)]">GioPay Mainnet: </strong>
                       {msg.intent.shieldedGuarantee}
                     </span>
                   </div>
@@ -357,7 +419,20 @@ export function ChatPayTab({
                   <div className="mt-3 space-y-2.5">
                     <div className="flex items-start gap-2 rounded-2xl bg-[var(--green-soft)] p-3 text-xs text-[var(--green)]">
                       <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>{msg.resultNote}</span>
+                      <div className="space-y-1">
+                        <p>{msg.resultNote}</p>
+                        {msg.txHash ? (
+                          <a
+                            href={`${BSCSCAN_TX_BASE}${msg.txHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-mono underline"
+                          >
+                            <span>View BscScan TX</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        ) : null}
+                      </div>
                     </div>
                     {msg.shareUrl ? (
                       <div className="flex flex-wrap gap-2">
@@ -371,7 +446,7 @@ export function ChatPayTab({
                           className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#25D366] px-3 text-xs font-semibold text-white"
                         >
                           <MessageCircle className="h-3.5 w-3.5" />
-                          <span>Share on WhatsApp</span>
+                          <span>WhatsApp</span>
                         </a>
                         <a
                           href={buildTelegramShareUrl(
@@ -383,7 +458,7 @@ export function ChatPayTab({
                           className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#229ED9] px-3 text-xs font-semibold text-white"
                         >
                           <Send className="h-3.5 w-3.5" />
-                          <span>Share on Telegram</span>
+                          <span>Telegram</span>
                         </a>
                         {msg.claimPayload ? (
                           <button
@@ -391,7 +466,7 @@ export function ChatPayTab({
                             onClick={() => onOpenClaimPreview(msg.claimPayload!)}
                             className="apple-btn-secondary inline-flex h-9 items-center rounded-xl px-3 text-xs"
                           >
-                            Test Claim
+                            Claim / Reclaim
                           </button>
                         ) : null}
                         {msg.payPayload ? (
@@ -400,7 +475,7 @@ export function ChatPayTab({
                             onClick={() => onOpenPayPreview(msg.payPayload!)}
                             className="apple-btn-secondary inline-flex h-9 items-center rounded-xl px-3 text-xs"
                           >
-                            Preview Link
+                            Open Sheet
                           </button>
                         ) : null}
                       </div>
@@ -422,7 +497,7 @@ export function ChatPayTab({
                       ) : null}
                       <span>
                         {executingId === msg.id
-                          ? "Executing AnomaPay SDK..."
+                          ? "Confirming on BSC Mainnet..."
                           : msg.intent.ctaLabel}
                       </span>
                     </button>
@@ -434,7 +509,6 @@ export function ChatPayTab({
         ))}
       </div>
 
-      {/* Suggestion Chips */}
       <div className="mb-3 flex flex-wrap gap-1.5">
         {CHAT_SUGGESTIONS.map((s) => (
           <button
@@ -448,7 +522,6 @@ export function ChatPayTab({
         ))}
       </div>
 
-      {/* Composer */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -460,7 +533,7 @@ export function ChatPayTab({
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder='Try "Split $80 USDT across 4 friends on WhatsApp"...'
+          placeholder='Try "Create a 0.002 BNB gift envelope for WhatsApp"...'
           className="apple-input h-12 flex-1 rounded-full px-5 text-sm"
         />
         <button
