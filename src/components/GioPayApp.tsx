@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Address } from "viem";
 import {
-  CreditCard,
   Eye,
+  Fingerprint,
   MessageSquare,
   Monitor,
   Moon,
@@ -21,8 +21,6 @@ import {
   type VaultSession,
 } from "@/lib/anomaEngine";
 import {
-  ANOMA_BSC_PROTOCOL_ADAPTER,
-  BSCSCAN_ADDR_BASE,
   connectMainnetWallet,
   fetchLiveMainnetBalances,
   verifyProtocolAdapterLive,
@@ -39,22 +37,18 @@ import {
   type TelegramWebAppInfo,
 } from "@/lib/shareLinks";
 import { GioPayLogo } from "./GioPayLogo";
-import { XRayTab } from "./XRayTab";
-import { PayTab } from "./PayTab";
+import { WalletHome, type AccountMode } from "./WalletHome";
 import { ChatPayTab } from "./ChatPayTab";
-import { VaultTab } from "./VaultTab";
+import { XRayTab } from "./XRayTab";
 import { ClaimAndPayModal } from "./ClaimAndPayModal";
 
-type ActiveTab = "xray" | "pay" | "chat" | "vault";
+type ActiveTab = "wallet" | "chat" | "xray";
 type ThemePreference = "light" | "dark" | "auto";
 
 export function GioPayApp() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("pay");
+  const [activeTab, setActiveTab] = useState<ActiveTab>("wallet");
   const [themePref, setThemePref] = useState<ThemePreference>("auto");
-  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
-
-  const [sdkState, setSdkState] = useState<"loading" | "ready" | "error">("loading");
-  const [sdkError, setSdkError] = useState<string | null>(null);
+  const [accountMode, setAccountMode] = useState<AccountMode>(null);
 
   const [connectedAddress, setConnectedAddress] = useState<Address | null>(null);
   const [connectedBalances, setConnectedBalances] =
@@ -96,7 +90,6 @@ export function GioPayApp() {
       } else {
         resolved = pref;
       }
-      setResolvedTheme(resolved);
       if (typeof document !== "undefined") {
         document.documentElement.setAttribute("data-theme", resolved);
       }
@@ -164,21 +157,16 @@ export function GioPayApp() {
 
     ensureAnomaSdk()
       .then(async () => {
-        setSdkState("ready");
         const restored = await restoreSavedVaultSession();
         if (restored) {
           setVault(restored);
+          setAccountMode("passkey");
           fetchLiveMainnetBalances(restored.stealthEvmAddress)
             .then((b) => setVaultBalances(b))
             .catch(() => {});
         }
       })
-      .catch((err) => {
-        setSdkState("error");
-        setSdkError(
-          err instanceof Error ? err.message : "WASM failed to initialize."
-        );
-      });
+      .catch(() => {});
 
     verifyProtocolAdapterLive()
       .then((status) => setProtocolAdapter(status))
@@ -225,25 +213,27 @@ export function GioPayApp() {
     });
   }, []);
 
+  const activeBalances =
+    accountMode === "passkey" ? vaultBalances : connectedBalances;
+
   const navItems: Array<{
     id: ActiveTab;
     label: string;
-    icon: typeof Eye;
+    icon: typeof Wallet;
   }> = [
-    { id: "xray", label: "X-Ray", icon: Eye },
-    { id: "pay", label: "Pay", icon: CreditCard },
+    { id: "wallet", label: "Wallet", icon: Wallet },
     { id: "chat", label: "Chat Pay", icon: MessageSquare },
-    { id: "vault", label: "Vault", icon: Wallet },
+    { id: "xray", label: "X-Ray", icon: Eye },
   ];
 
   return (
     <div className="min-h-screen pb-24 sm:pb-14">
-      {/* Top Frosted Apple Wallet Header */}
+      {/* Clean Top Frosted Apple Wallet Header */}
       <header className="apple-glass sticky top-0 z-40 border-x-0 border-t-0">
         <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
           <button
             type="button"
-            onClick={() => setActiveTab("pay")}
+            onClick={() => setActiveTab("wallet")}
             className="flex items-center gap-2.5 text-left"
           >
             <GioPayLogo className="h-8 w-8" />
@@ -252,13 +242,12 @@ export function GioPayApp() {
                 GioPay
               </span>
               <span className="mt-0.5 block text-[11px] text-[var(--ink-tertiary)] leading-none">
-                {tgInfo.isTelegram
-                  ? `Telegram Mini App${tgInfo.username ? ` · @${tgInfo.username}` : ""}`
-                  : "BNB Smart Chain Mainnet"}
+                {tgInfo.isTelegram ? "Telegram Mini App" : "BNB Chain Mainnet"}
               </span>
             </div>
           </button>
 
+          {/* 3-Tab Apple Segmented Nav */}
           <nav
             aria-label="Primary"
             className="hidden items-center gap-1 rounded-full bg-[var(--bg-subtle)] p-1 md:flex"
@@ -274,7 +263,7 @@ export function GioPayApp() {
                     setActiveTab(item.id);
                     tgInfo.haptic("light");
                   }}
-                  className={`flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition ${
+                  className={`flex h-9 items-center gap-1.5 rounded-full px-5 text-xs font-semibold transition ${
                     active
                       ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-sm"
                       : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
@@ -287,21 +276,33 @@ export function GioPayApp() {
             })}
           </nav>
 
+          {/* Right: Single Account Pill (only when signed in) + Light/Auto/Dark */}
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleConnectWallet().catch(() => {})}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:opacity-85"
-            >
-              <Wallet className="h-3.5 w-3.5 text-[var(--accent)]" />
-              {connectedAddress ? (
-                <span className="tabular-nums font-mono">
-                  {connectedAddress.slice(0, 6)}...{connectedAddress.slice(-4)}
+            {accountMode ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountMode(null);
+                  setActiveTab("wallet");
+                  tgInfo.haptic("light");
+                }}
+                title="Switch Passkey or Wallet"
+                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:opacity-85"
+              >
+                {accountMode === "passkey" ? (
+                  <Fingerprint className="h-3.5 w-3.5 text-[var(--green)]" />
+                ) : (
+                  <Wallet className="h-3.5 w-3.5 text-[var(--accent)]" />
+                )}
+                <span>
+                  {accountMode === "passkey"
+                    ? "Passkey"
+                    : connectedAddress
+                      ? `${connectedAddress.slice(0, 6)}...${connectedAddress.slice(-4)}`
+                      : "Wallet"}
                 </span>
-              ) : (
-                <span>Connect Wallet</span>
-              )}
-            </button>
+              </button>
+            ) : null}
 
             <div
               role="group"
@@ -345,76 +346,39 @@ export function GioPayApp() {
             Private money on BNB Chain, as simple as Apple Cash.
           </h1>
           <p className="mt-3 text-[15px] leading-relaxed text-[var(--ink-secondary)] sm:text-base">
-            Audit live BNB Smart Chain exposure, fund real mainnet gift
-            envelopes and group splits over WhatsApp or Telegram, or pay in
-            plain English — powered by the official AnomaPay Rust-WASM SDK.
+            Send WhatsApp and Telegram gift links, split bills privately, or
+            audit any wallet&apos;s exposure — live on BNB Smart Chain Mainnet
+            with the official AnomaPay SDK.
           </p>
         </section>
 
-        {/* Live Mainnet & SDK Telemetry Strip */}
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[var(--ink-secondary)]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{
-                  background:
-                    sdkState === "ready"
-                      ? "var(--green)"
-                      : sdkState === "error"
-                        ? "var(--red)"
-                        : "var(--amber)",
-                }}
-              />
-              {sdkState === "ready"
-                ? "AnomaPay Rust-WASM Ready"
-                : sdkState === "error"
-                  ? `SDK Error: ${sdkError}`
-                  : "Loading AnomaPay WASM..."}
-            </span>
-            <span className="hidden text-[var(--ink-tertiary)] sm:inline">|</span>
-            <span>
-              BSC Mainnet Protocol Adapter:{" "}
-              <a
-                href={`${BSCSCAN_ADDR_BASE}${ANOMA_BSC_PROTOCOL_ADAPTER}`}
-                target="_blank"
-                rel="noreferrer"
-                className="font-mono text-[var(--ink-primary)] hover:text-[var(--accent)]"
-              >
-                {ANOMA_BSC_PROTOCOL_ADAPTER.slice(0, 8)}...
-                {ANOMA_BSC_PROTOCOL_ADAPTER.slice(-6)}
-              </a>
-              {protocolAdapter?.live ? (
-                <span className="tabular-nums ml-1.5 text-[var(--green)]">
-                  (Block #{protocolAdapter.blockNumber.toLocaleString()} · BNB $
-                  {protocolAdapter.bnbUsdPrice.toFixed(2)})
-                </span>
-              ) : null}
-            </span>
-          </div>
-          <span className="text-[var(--ink-tertiary)]">
-            {resolvedTheme === "dark" ? "Dark" : "Light"}
-            {themePref === "auto" ? " (Auto)" : ""}
-          </span>
-        </div>
-
         <div className="animate-sheet-in">
-          {activeTab === "xray" ? (
-            <XRayTab
-              connectedAddress={connectedAddress}
-              report={xrayReport}
-              onConnectWallet={handleConnectWallet}
-              onReportChange={(rep) => setXrayReport(rep)}
-              onGoVault={() => setActiveTab("vault")}
-              onHaptic={() => tgInfo.haptic("light")}
-            />
-          ) : activeTab === "pay" ? (
-            <PayTab
+          {activeTab === "wallet" ? (
+            <WalletHome
+              accountMode={accountMode}
               vault={vault}
               connectedAddress={connectedAddress}
-              connectedBalances={connectedBalances}
-              vaultBalances={vaultBalances}
+              activeBalances={activeBalances}
+              loadingBalances={loadingBalances}
+              history={history}
+              protocolAdapter={protocolAdapter}
+              onSelectMode={(mode) => {
+                setAccountMode(mode);
+                if (mode === "passkey" && vault) {
+                  refreshAllBalances(undefined, vault);
+                } else if (mode === "wallet" && connectedAddress) {
+                  refreshAllBalances(connectedAddress, undefined);
+                }
+              }}
               onConnectWallet={handleConnectWallet}
+              onVaultChange={(session) => {
+                setVault(session);
+                if (session) {
+                  refreshAllBalances(undefined, session);
+                } else {
+                  setVaultBalances(null);
+                }
+              }}
               onEnsureVault={ensureVaultSession}
               onRecordTx={recordTx}
               onRefreshBalances={() => refreshAllBalances()}
@@ -435,24 +399,12 @@ export function GioPayApp() {
               onHaptic={() => tgInfo.haptic("light")}
             />
           ) : (
-            <VaultTab
-              vault={vault}
+            <XRayTab
               connectedAddress={connectedAddress}
-              vaultBalances={vaultBalances}
-              loadingBalances={loadingBalances}
-              history={history}
-              protocolAdapter={protocolAdapter}
+              report={xrayReport}
               onConnectWallet={handleConnectWallet}
-              onVaultChange={(session) => {
-                setVault(session);
-                if (session) {
-                  refreshAllBalances(undefined, session);
-                } else {
-                  setVaultBalances(null);
-                }
-              }}
-              onRecordTx={recordTx}
-              onRefreshBalances={() => refreshAllBalances()}
+              onReportChange={(rep) => setXrayReport(rep)}
+              onGoVault={() => setActiveTab("wallet")}
               onHaptic={() => tgInfo.haptic("light")}
             />
           )}
@@ -460,19 +412,19 @@ export function GioPayApp() {
 
         <footer className="mt-12 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-6 text-xs text-[var(--ink-tertiary)]">
           <p>
-            100% live BNB Smart Chain Mainnet (Chain ID 56) · Chainlink oracle
-            pricing · Official <code className="font-mono">@anomaorg/anoma-app-sdk</code>{" "}
-            Rust-WASM.
+            GioPay · BNB Smart Chain Mainnet (56) · Powered by{" "}
+            <code className="font-mono">@anomaorg/anoma-app-sdk</code>
           </p>
           <p>BNB Chain Privacy Hackathon · AnomaPay Track</p>
         </footer>
       </main>
 
+      {/* Mobile 3-Tab iOS Bottom Bar */}
       <nav
         aria-label="Mobile navigation"
         className="apple-glass fixed inset-x-0 bottom-0 z-40 border-x-0 border-b-0 px-3 pb-[env(safe-area-inset-bottom)] md:hidden"
       >
-        <div className="mx-auto grid h-16 max-w-md grid-cols-4">
+        <div className="mx-auto grid h-16 max-w-md grid-cols-3">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
