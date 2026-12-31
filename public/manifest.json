@@ -1,0 +1,16 @@
+{
+  "name": "GioPay",
+  "short_name": "GioPay",
+  "description": "Private money on BNB Chain powered by AnomaPay",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f5f7",
+  "theme_color": "#0071e3",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

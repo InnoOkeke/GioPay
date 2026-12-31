@@ -1,0 +1,32 @@
+{
+  "name": "giopay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GioPay — Apple Wallet-grade private payments, wallet X-Ray, group splits, and chat-native shielded links for BNB Chain powered by AnomaPay.",
+  "scripts": {
+    "dev": "next dev --port 3001",
+    "build": "next build",
+    "start": "next start --port 3001",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaorg/anoma-app-sdk": "^2.0.1",
+    "lucide-react": "^0.511.0",
+    "next": "^15.3.3",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "viem": "^2.53.1",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.8",
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^5.8.3"
+  }
+}
